@@ -82,6 +82,7 @@ def test_merge_fills_only_missing_outdoor_pressure_and_preserves_json(client):
             return [dict(row) for row in rows]
 
     got = asyncio.run(readback())
+    assert len(got) == 4  # pressure sync must never insert observations
     by_key = {(row["mac"], row["dateutc_ms"]): row for row in got}
     first = by_key[(outdoor, base + 60_000)]
     second = by_key[(outdoor, base + 240_000)]

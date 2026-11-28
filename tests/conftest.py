@@ -302,7 +302,7 @@ def client(temp_env: str, monkeypatch: pytest.MonkeyPatch):
     # apns/relay entries document.
     for mod in ["app.config", "app.maintenance",
                 "app.db", "app.insights", "app.wu_upload",
-                "app.capture", "app.ingest", "app.discovery",
+                "app.capture", "app.ingest", "app.discovery", "app.wu_pressure_sync",
                 "app.alerts", "app.apns", "app.relay", "app.integrations",
                 "app.main"]:
         if mod in importlib.sys.modules: importlib.reload(importlib.sys.modules[mod])

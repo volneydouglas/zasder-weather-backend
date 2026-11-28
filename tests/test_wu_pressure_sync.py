@@ -26,7 +26,7 @@ def _wu(epoch, high, low):
 def test_pressure_parser_averages_and_rejects_bad_values():
     samples = wu_pressure_sync._pressure_samples([
         _wu(1_700_000_000, 30.2, 30.0),
-        _wu(1_700_000_300, 80.0, 30.0),
+        _wu(1_700_000_300, 80.0, 0.0),
         {"epoch": 1_700_000_600, "imperial": {"pressureMin": 29.8}},
         {"epoch": "bad", "imperial": {"pressureMax": 30.0}},
     ])

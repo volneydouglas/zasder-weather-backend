@@ -75,6 +75,9 @@ def _pressure_samples(observations: list[dict]) -> list[tuple[int, float]]:
         epoch = item.get("epoch")
         if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
             continue
+        epoch = float(epoch)
+        if not math.isfinite(epoch) or epoch <= 0:
+            continue
         epoch_ms = int(epoch if epoch > 10**12 else epoch * 1000)
         pressure = _pressure_value(item)
         if pressure is not None:

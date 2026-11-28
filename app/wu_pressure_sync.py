@@ -12,7 +12,7 @@ import bisect
 import logging
 import math
 import time
-from datetime import date, datetime, time as dt_time, timedelta, timezone
+from datetime import date, datetime, time as dt_time, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -219,13 +219,22 @@ async def _run_forever() -> None:
         _run_lock = asyncio.Lock()
     previous_day_checked: date | None = None
     previous_day_check_s = 0.0
+    startup_catchup_done = False
     while True:
         try:
             async with _run_lock:
                 today = datetime.now(_timezone()).date()
                 total = await sync_day(today)
                 now_s = time.monotonic()
-                if (previous_day_checked != today
+                if not startup_catchup_done:
+                    # A restart after an outage catches up the most recent
+                    # seven local calendar days; each day is one WU API call.
+                    for days_back in range(1, 7):
+                        total += await sync_day(today - timedelta(days=days_back))
+                    startup_catchup_done = True
+                    previous_day_checked = today
+                    previous_day_check_s = now_s
+                elif (previous_day_checked != today
                         or now_s - previous_day_check_s >= PREVIOUS_DAY_INTERVAL_S):
                     total += await sync_day(today - timedelta(days=1))
                     previous_day_checked = today

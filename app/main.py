@@ -578,6 +578,12 @@ async def lifespan(app: FastAPI):
     # the day stored; a day with no ET is retried, never stored as zero.
     app.state.daily_et_task = asyncio.create_task(_daily_et_job())
 
+    # Pressure-only WU sync: enrich existing outdoor observations without
+    # inserting rows or changing any other weather field.
+    from . import wu_pressure_sync
+    await wu_pressure_sync.start()
+    app.state.wu_pressure_sync = wu_pressure_sync
+
     # Daily "is there a newer release?" check → status-page banner + /api/version.
     update_checker = UpdateChecker(app)
     update_checker.start()
@@ -628,6 +634,8 @@ async def lifespan(app: FastAPI):
         await alert_monitor.stop()
         from . import wu_import
         await wu_import.stop()
+        from . import wu_pressure_sync
+        await wu_pressure_sync.stop()
         await update_checker.stop()
         await self_updater.stop()
         if mqtt_pub is not None: await mqtt_pub.stop()

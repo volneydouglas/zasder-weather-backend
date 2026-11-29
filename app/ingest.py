@@ -38,6 +38,8 @@ import re
 import secrets as _secrets
 import time
 import weakref
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from collections import deque
 from typing import Annotated, Any
 
@@ -58,6 +60,51 @@ router = APIRouter()
 # sloppy source clock; 400 days back is generous for any live sensor while
 # still keeping garbage out of the records/aggregate windows.
 _FUTURE_SKEW_MS = 15 * 60 * 1000
+
+# Uses the same solar-declination approximation as the historical correction.
+_UV_SEASONAL_MAC = "5D:5D:01:00:02:AD"
+_UV_FALLBACK_LATITUDE = 40.6239
+
+
+def _seasonal_uv_ceiling(day, latitude_deg: float) -> float:
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365.2422 * (n - 1)
+    dec = (
+        0.006918 - 0.399912 * math.cos(g)
+        + 0.070257 * math.sin(g)
+        - 0.006758 * math.cos(2*g)
+        + 0.000907 * math.sin(2*g)
+        - 0.002697 * math.cos(3*g)
+        + 0.00148 * math.sin(3*g)
+    )
+    lat = math.radians(latitude_deg)
+    mu = math.sin(lat) * math.sin(dec) + math.cos(lat) * math.cos(dec)
+    return 0.0 if mu <= 0 else 12.5 * (mu ** 2.42)
+
+
+def _cap_seasonal_uv(mac: str, flat: dict[str, Any]) -> None:
+    """Cap UV for the configured outdoor Atlas only; leave other devices alone."""
+    uv = flat.get("uv")
+    if mac != _UV_SEASONAL_MAC or uv is None:
+        return
+    if isinstance(uv, bool) or not isinstance(uv, (int, float)) or not math.isfinite(uv):
+        return
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except Exception:
+        tz = ZoneInfo("America/New_York")
+    local_day = datetime.fromtimestamp(flat["dateutc"] / 1000, tz).date()
+    latitude = settings.forecast_lat
+    if latitude is None:
+        latitude = _UV_FALLBACK_LATITUDE
+    ceiling = _seasonal_uv_ceiling(local_day, latitude)
+    if uv > ceiling:
+        flat["uv"] = ceiling
+        log.warning("seasonal UV cap applied for %s: %.2f -> %.2f",
+                    mac, uv, ceiling)
+
+_PAST_HORIZON_MS = 400 * 24 * 3600 * 1000
+
 _PAST_HORIZON_MS = 400 * 24 * 3600 * 1000
 
 
@@ -1278,6 +1325,9 @@ async def _do_ingest(payload_obj: Any) -> dict[str, Any]:
         # whose input the bands then null is never stored, whoever
         # first computed it (CodeRabbit, PR #40).
         flat["_feels_derived"] = True
+
+    # Cap future UV readings for the outdoor station only.
+    _cap_seasonal_uv(mac, flat)
 
     # Physical plausibility bands next (records QC): decode garbage — values
     # beyond world-record extremes — is nulled field-by-field before it can

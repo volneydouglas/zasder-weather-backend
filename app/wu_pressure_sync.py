@@ -35,11 +35,9 @@ _run_lock: asyncio.Lock | None = None
 
 
 def _timezone() -> ZoneInfo:
-    try:
-        return ZoneInfo(settings.timezone)
-    except Exception:
-        log.warning("invalid TIMEZONE setting for WU pressure sync; using UTC")
-        return ZoneInfo("UTC")
+    # The WU station is in Somerville, NJ. Keep this sync on station-local
+    # dates even if the rest of the app is configured to UTC.
+    return ZoneInfo("America/New_York")
 
 
 def _day_bounds_ms(day: date) -> tuple[int, int]:

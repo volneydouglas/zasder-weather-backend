@@ -15,11 +15,11 @@ their daily source is. A value Open-Meteo did not send is None, never 0
 from __future__ import annotations
 
 import logging
-import math
 import time
 from typing import Any
 
 import httpx
+from .coerce import finite_number
 
 log = logging.getLogger(__name__)
 
@@ -39,20 +39,28 @@ FIELDS: dict[str, str] = {
     # wrong interval on a rising or falling sun (CodeRabbit, PR #85).
     "shortwave_radiation_instant": "solarradiation",
 }
+# 2.9 (Ken, 11-14: "multi-day hourly"): what the forecast strip's hours
+# need beyond the chart fields. These are NOT station field names on
+# purpose: a chart looks its dashed continuation up by its own field, and
+# a forecast "winddir" would start drawing one on the wind-direction chart
+# nobody asked for. Percent, WMO code, degrees, and 1/0 for whether the
+# sun is up in that hour (a clear hour at 2 AM is a moon, and the WMO code
+# alone cannot say which).
+EXTRA_FIELDS: dict[str, str] = {
+    "precipitation_probability": "precipProbability",
+    "weather_code": "weatherCode",
+    "wind_direction_10m": "windDirection",
+    "is_day": "isDay",
+}
 HPA_TO_INHG = 0.0295299830714
-MAX_HOURS = 72
+# A week of hours (2.9; 72 until then): the strip shows seven days and each
+# opens to its own hours. One upstream call either way, cached per point.
+MAX_HOURS = 168
 DEFAULT_HOURS = 48
 CACHE_TTL_S = 30 * 60
 
 # (lat, lon) rounded to the model's grid -> (fetched_at, response).
 _CACHE: dict[tuple[float, float], tuple[float, dict[str, Any]]] = {}
-
-
-def _finite(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    f = float(v)
-    return f if math.isfinite(f) else None
 
 
 def transform(body: dict[str, Any], hours: int, now_ms: int) -> dict[str, Any]:
@@ -66,13 +74,13 @@ def transform(body: dict[str, Any], hours: int, now_ms: int) -> dict[str, Any]:
     keep = [i for i, t in enumerate(times)
             if isinstance(t, (int, float)) and int(t) * 1000 >= hour_start][:hours]
     series: dict[str, list[float | None]] = {}
-    for om, field in FIELDS.items():
+    for om, field in {**FIELDS, **EXTRA_FIELDS}.items():
         raw = hourly.get(om)
         if not isinstance(raw, list):
             continue
         vals = []
         for i in keep:
-            v = _finite(raw[i]) if i < len(raw) else None
+            v = finite_number(raw[i]) if i < len(raw) else None
             if v is not None and om == "pressure_msl":
                 v = round(v * HPA_TO_INHG, 3)
             vals.append(v)
@@ -93,7 +101,7 @@ async def fetch(lat: float, lon: float, hours: int = DEFAULT_HOURS,
     if hit is None or time.monotonic() - hit[0] > CACHE_TTL_S:
         params = {
             "latitude": lat, "longitude": lon,
-            "hourly": ",".join(FIELDS),
+            "hourly": ",".join([*FIELDS, *EXTRA_FIELDS]),
             "temperature_unit": "fahrenheit", "wind_speed_unit": "mph",
             "precipitation_unit": "inch", "timeformat": "unixtime",
             "timezone": "UTC", "forecast_hours": MAX_HOURS + 1,
@@ -108,3 +116,10 @@ async def fetch(lat: float, lon: float, hours: int = DEFAULT_HOURS,
     else:
         body = hit[1]
     return transform(body, hours, now_ms)
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    _CACHE.clear()

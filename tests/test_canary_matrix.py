@@ -92,7 +92,7 @@ def seeded(client, monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _NoNetwork)
     # The integrations PUT normally probes upstream and (re)starts pollers —
     # both are network. The stored values are what the sweep cares about.
-    async def _no_probe(provider):
+    async def _no_probe(provider, found=None):
         return None
 
     async def _no_apply(self, provider):

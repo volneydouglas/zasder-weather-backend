@@ -35,7 +35,7 @@ import logging
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from . import db
+from . import db, integrations
 from . import live_state as ls
 
 log = logging.getLogger("crawlspace-watch")
@@ -200,8 +200,7 @@ async def _twc_low(cfg, coords: tuple[float, float], day: _dt.date) -> float | N
     from . import outlook as ol
     if getattr(cfg, "outlook_source", None) != ol.SOURCE_TWC:
         return None
-    from .main import effective_wu_key
-    key = await effective_wu_key()
+    key = await integrations.effective_wu_key()
     if not key:
         return None
     from .config import settings
@@ -298,6 +297,13 @@ async def _sensor_levels(c: Config, cfg, st: dict[str, Any],
                          devices: list[dict[str, Any]], now_ms: int, deliver) -> None:
     if not c.sensor_mac:
         return
+    # What has fired is one sensor's: the next one chosen starts armed, or a
+    # place already below the level stayed silent because the LAST sensor had
+    # said so (CodeRabbit, PR #130). State from before 2.9 names no sensor and
+    # is taken as this one's.
+    if st.get("sensorMac", c.sensor_mac) != c.sensor_mac:
+        st["urgentArmed"] = st["watchArmed"] = True
+    st["sensorMac"] = c.sensor_mac
     dev = next((d for d in devices if str(d.get("mac", "")).upper() == c.sensor_mac), None)
     if dev is None:
         return

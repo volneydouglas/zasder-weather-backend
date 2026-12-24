@@ -66,13 +66,13 @@ def test_coarsening_precision_moves_the_tiles_at_once(public):
 
 
 def test_a_stale_page_from_an_older_setting_is_never_served(public, monkeypatch):
-    from app import main as M
+    from app.routers import public as _pub
     _share(public, enabled=True, location_precision="exact")
     public.get("/embed")
-    built_at, html, gen = M._PUBLIC_DASH_CACHE
+    built_at, html, gen = _pub._PUBLIC_DASH_CACHE
     # Age it into the serve-stale band, then change the setting.
-    monkeypatch.setattr(M, "_PUBLIC_DASH_CACHE",
-                        (built_at - M._PUBLIC_DASH_TTL_S - 5, html, gen))
+    monkeypatch.setattr(_pub, "_PUBLIC_DASH_CACHE",
+                        (built_at - _pub._PUBLIC_DASH_TTL_S - 5, html, gen))
     _share(public, enabled=False)
     assert TILE not in public.get("/embed").text
 
@@ -80,10 +80,11 @@ def test_a_stale_page_from_an_older_setting_is_never_served(public, monkeypatch)
 def test_a_build_in_flight_across_a_change_is_not_stored(public, monkeypatch):
     """The build starts under exact sharing, the owner turns sharing off
     while it runs: its page must not be cached or served."""
-    from app import main as M, publish_policy as pp
+    from app import publish_policy as pp
+    from app.routers import public as _pub
     _share(public, enabled=True, location_precision="exact")
-    M._PUBLIC_DASH_CACHE = None
-    real = M._build_public_dashboard
+    _pub._PUBLIC_DASH_CACHE = None
+    real = _pub._build_public_dashboard
     calls = []
 
     async def slow_build(devices, now_ms):
@@ -92,28 +93,29 @@ def test_a_build_in_flight_across_a_change_is_not_stored(public, monkeypatch):
         if len(calls) == 1:
             pp.bump()          # the change lands mid-build
         return html
-    monkeypatch.setattr(M, "_build_public_dashboard", slow_build)
-    out = asyncio.run(M._cached_public_dashboard_raw([], int(time.time() * 1000)))
+    monkeypatch.setattr(_pub, "_build_public_dashboard", slow_build)
+    out = asyncio.run(_pub._cached_public_dashboard_raw([], int(time.time() * 1000)))
     assert len(calls) == 2, "the page built under the old setting was rebuilt"
-    assert M._PUBLIC_DASH_CACHE[2] == pp.generation()
+    assert _pub._PUBLIC_DASH_CACHE[2] == pp.generation()
     assert out is not None
 
 
 def test_a_background_refresh_across_a_change_is_dropped(public, monkeypatch):
-    from app import main as M, publish_policy as pp
+    from app import publish_policy as pp
+    from app.routers import public as _pub
     _share(public, enabled=True, location_precision="exact")
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
 
     async def build(devices, now_ms):
         pp.bump()
         return "<old policy page>"
-    monkeypatch.setattr(M, "_build_public_dashboard", build)
+    monkeypatch.setattr(_pub, "_build_public_dashboard", build)
 
     async def go():
-        M._refresh_public_dashboard_soon([], 0)
-        await M._PUBLIC_DASH_REFRESH_TASK
+        _pub._refresh_public_dashboard_soon([], 0)
+        await _pub._PUBLIC_DASH_REFRESH_TASK
     asyncio.run(go())
-    assert M._PUBLIC_DASH_CACHE is None
+    assert _pub._PUBLIC_DASH_CACHE is None
 
 
 def test_switching_the_mapped_station_drops_the_old_stations_link(public):

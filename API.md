@@ -132,7 +132,7 @@ talking to.
   "update_available": false,
   "checked_ms": 1792112400000,
   "enabled": true,
-  "capabilities": ["stable-api"],
+  "capabilities": ["stable-api", "diagnostics"],
   "disk": {"total_bytes": 3170893824, "free_bytes": 2147483648, "used_pct": 32.3},
   "one_tap": null,
   "update_request": null
@@ -160,6 +160,7 @@ later release in the same major version keeps it.
 | Capability | Meaning |
 |---|---|
 | `stable-api` | Everything on this page is served as described and kept to the promise above. |
+| `diagnostics` | `GET /api/diagnostics` (the server's own state in one piece: version, uptime, database shape, disk, source health, which settings are set by name, each station's latest row, a credential-scrubbed log tail) and `GET /api/devices/{mac}/history/census?hours=24` (per stored column, how many rows of the window hold each SQLite type, with a sample) exist. Operator token only; both are read-only. The apps show "Copy diagnostics" when this is present. |
 
 Servers older than 2.7 have no `capabilities` field at all. They serve
 the same endpoints and fields, but without the promise; treat a missing

@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from typing import Any
 
 from . import db
+from .coerce import finite
 
 log = logging.getLogger("health")
 
@@ -63,14 +63,6 @@ def _reset_for_tests() -> None:
     _last_flatline_ms.clear()
 
 
-def _f(v) -> float | None:
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
-
-
 def battery_low_fields(last: dict[str, Any]) -> list[str]:
     """Pure: which battery flags read LOW under conventions we trust."""
     low = []
@@ -78,7 +70,7 @@ def battery_low_fields(last: dict[str, Any]) -> list[str]:
         v = last.get(f)
         if v is None:
             continue
-        fv = _f(v)
+        fv = finite(v)
         if fv is not None and fv == 0.0:
             low.append(f)
     if str(last.get("battery_outdoor") or "").strip().lower() == "low":
@@ -142,7 +134,7 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int,
         for f in _SENSOR_FIELDS:
             kind = f"sensor:{f}"
             prev = states.get((mac, kind), 0)
-            if _f(last.get(f)) is not None:
+            if finite(last.get(f)) is not None:
                 if seen.get(f) != obs_ms:
                     seen[f] = obs_ms
                     dirty = True

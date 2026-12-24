@@ -264,12 +264,12 @@ def test_wind_rose_negative_speed_not_binned_as_strongest():
 # ───────────── R3-86: read-side MAC normalization ─────────────
 
 def test_format_mac_normalizes_colonized_lowercase():
-    from app.ingest import _format_mac
-    assert _format_mac("aa:bb:cc:dd:ee:ff") == "AA:BB:CC:DD:EE:FF"
-    assert _format_mac("AABBCCDDEEFF") == "AA:BB:CC:DD:EE:FF"
-    assert _format_mac("AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"
-    assert _format_mac("not-a-mac") == "not-a-mac"     # passthrough unchanged
-    assert _format_mac("") == ""
+    from app.macs import format_mac
+    assert format_mac("aa:bb:cc:dd:ee:ff") == "AA:BB:CC:DD:EE:FF"
+    assert format_mac("AABBCCDDEEFF") == "AA:BB:CC:DD:EE:FF"
+    assert format_mac("AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"
+    assert format_mac("not-a-mac") == "not-a-mac"     # passthrough unchanged
+    assert format_mac("") == ""
 
 
 def test_read_endpoints_accept_lowercase_colonized_mac(client):

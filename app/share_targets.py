@@ -39,6 +39,7 @@ import httpx
 
 from . import db
 from .version import __version__
+from .coerce import finite
 
 log = logging.getLogger("share")
 
@@ -145,14 +146,6 @@ async def _cwop_connect():
     raise last_err or TimeoutError("cwop connect failed")
 
 
-def _f(v) -> float | None:
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
-
-
 # ── config + status (server_kv) ─────────────────────────────────────────
 
 async def get_config(target: str) -> dict[str, Any]:
@@ -211,7 +204,7 @@ def pwsweather_params(cfg: dict, obs: dict, now_utc: _dt.datetime) -> dict:
                      ("baromrelin", "baromin"), (RAIN_LAST_HOUR, "rainin"),
                      ("dailyrainin", "dailyrainin"),
                      ("solarradiation", "solarradiation"), ("uv", "UV")):
-        v = _f(obs.get(src))
+        v = finite(obs.get(src))
         if v is not None:
             p[dst] = v
     return p
@@ -252,7 +245,7 @@ def windy_params(obs: dict) -> dict:
                      ("baromrelin", "baromin"), (RAIN_LAST_HOUR, "rainin"),
                      ("uv", "uv"), ("dewPoint", "dewptf"),
                      ("solarradiation", "solarradiation")):
-        v = _f(obs.get(src))
+        v = finite(obs.get(src))
         if v is not None:
             p[dst] = v
     return p
@@ -276,23 +269,23 @@ def weathercloud_params(cfg: dict, obs: dict) -> dict:
         if v is not None:
             p[name] = int(round(v))
 
-    t = _f(obs.get("tempf"))
+    t = finite(obs.get("tempf"))
     put("temp", None if t is None else (t - 32) * 5 / 9 * 10)
-    h = _f(obs.get("humidity"))
+    h = finite(obs.get("humidity"))
     put("hum", h)
-    d = _f(obs.get("dewPoint"))
+    d = finite(obs.get("dewPoint"))
     put("dew", None if d is None else (d - 32) * 5 / 9 * 10)
-    b = _f(obs.get("baromrelin"))
+    b = finite(obs.get("baromrelin"))
     put("bar", None if b is None else b * 33.8639 * 10)
-    w = _f(obs.get("windspeedmph"))
+    w = finite(obs.get("windspeedmph"))
     put("wspd", None if w is None else w * 0.44704 * 10)
-    g = _f(obs.get("windgustmph"))
+    g = finite(obs.get("windgustmph"))
     put("wspdhi", None if g is None else g * 0.44704 * 10)
-    wd = _f(obs.get("winddir"))
+    wd = finite(obs.get("winddir"))
     put("wdir", wd)
-    r = _f(obs.get("dailyrainin"))
+    r = finite(obs.get("dailyrainin"))
     put("rain", None if r is None else r * 25.4 * 10)
-    uv = _f(obs.get("uv"))
+    uv = finite(obs.get("uv"))
     put("uvi", None if uv is None else uv * 10)
     return p
 
@@ -322,32 +315,32 @@ def cwop_packet(station_id: str, lat: float, lon: float, obs: dict,
     b sea-level pressure in tenths of mb."""
     lat_s, lon_s = _aprs_latlon(lat, lon)
     ts = now_utc.strftime("%d%H%M")
-    wind_dir = _f(obs.get("winddir"))
-    wind = _f(obs.get("windspeedmph"))
-    gust = _f(obs.get("windgustmph"))
+    wind_dir = finite(obs.get("winddir"))
+    wind = finite(obs.get("windspeedmph"))
+    gust = finite(obs.get("windgustmph"))
     body = (f"{station_id}>APRS,TCPIP*:@{ts}z{lat_s}/{lon_s}"
             f"_{_wx3(wind_dir)}/{_wx3(wind)}g{_wx3(gust)}")
-    t = _f(obs.get("tempf"))
+    t = finite(obs.get("tempf"))
     if t is None:
         body += "t..."
     elif t < 0:
         body += f"t-{int(round(min(-t, 99))):02d}"
     else:
         body += f"t{int(round(min(t, 999))):03d}"
-    r = _f(obs.get(RAIN_LAST_HOUR))
+    r = finite(obs.get(RAIN_LAST_HOUR))
     if r is not None:
         body += f"r{int(round(min(r, 9.99) * 100)):03d}"
-    p_mid = _f(obs.get("dailyrainin"))
+    p_mid = finite(obs.get("dailyrainin"))
     if p_mid is not None:
         body += f"P{int(round(min(p_mid, 9.99) * 100)):03d}"
-    h = _f(obs.get("humidity"))
+    h = finite(obs.get("humidity"))
     if h is not None and 0 <= h <= 100:
         # Out-of-range readings are OMITTED, not clamped: "h-3" broke the
         # fixed-width packet (R7), and clamping a sub-zero glitch published
         # it as saturated air (R8 S9). A missing group is honest.
         hh = int(round(h))
         body += f"h{0 if hh >= 100 else hh:02d}"
-    b = _f(obs.get("baromrelin"))
+    b = finite(obs.get("baromrelin"))
     if b is not None:
         body += f"b{int(round(b * 33.8639 * 10)):05d}"
     body += "ZasderWeather"
@@ -361,7 +354,7 @@ def _reading_time(obs: dict, now_ms: int) -> _dt.datetime:
     monitor's clock was stamped on every upload before (2.1 pre-release
     review BE-5), so a station that died at 02:00 had that reading
     published as current every few minutes, indefinitely."""
-    ts = _f(obs.get("dateutc"))
+    ts = finite(obs.get("dateutc"))
     return _dt.datetime.fromtimestamp((ts if ts is not None else now_ms) / 1000,
                                       _dt.timezone.utc)
 
@@ -380,7 +373,7 @@ def reading_too_old(obs: dict, now_ms: int, target: str,
     reading dead, and an hourly CWOP cadence must not let a two-hour-old
     reading through (round-three review BE-F9). `cfg` is accepted for the
     callers' sake and deliberately unused."""
-    ts = _f(obs.get("dateutc"))
+    ts = finite(obs.get("dateutc"))
     if ts is None:
         return None            # legacy rows without a stamp: unchanged
     age = now_ms - ts
@@ -511,6 +504,28 @@ def _coords(device: dict[str, Any]) -> tuple[float, float] | None:
     return lat_f, lon_f
 
 
+def _configured_device(want: str, devices: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The device a saved `mac` names. The saved value is a row's own key
+    since 2.9, so an exact match wins: device keys that are not MACs are
+    case-sensitive ("Yard-1" and "YARD-1" can be two stations), and a
+    case-blind match sent whichever came first (CodeRabbit, PR #152).
+    Then a MAC in another spelling (format_mac). Last, for a setting saved
+    before 2.9 in a different case from its row, a case-blind match, but
+    only when exactly ONE device answers to it: two is a guess, and a
+    guess here publishes the wrong station's readings."""
+    from .macs import format_mac
+    keys = [str(d.get("mac") or "") for d in devices]
+    for d, k in zip(devices, keys):
+        if k == want:
+            return d
+    norm = format_mac(want)
+    for d, k in zip(devices, keys):
+        if format_mac(k) == norm:
+            return d
+    blind = [d for d, k in zip(devices, keys) if k.upper() == want.upper()]
+    return blind[0] if len(blind) == 1 else None
+
+
 def station_for(cfg: dict | None, devices: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The device a target publishes: the configured `mac`, or when none
     is configured the first weather station with a reading (the rule
@@ -521,13 +536,11 @@ def station_for(cfg: dict | None, devices: list[dict[str, Any]]) -> dict[str, An
     a configured station that is absent, deleted or silent returns None
     and the caller says so, rather than station B's readings going out
     under station A's network id. An air monitor is never a station."""
-    want = str((cfg or {}).get("mac") or "").upper()
+    want = str((cfg or {}).get("mac") or "")
     if want:
-        for d in devices:
-            if str(d.get("mac") or "").upper() == want:
-                if d.get("lastData") and not db.is_air_monitor_device(d):
-                    return d
-                return None
+        d = _configured_device(want, devices)
+        if d is not None and d.get("lastData") and not db.is_air_monitor_device(d):
+            return d
         return None
     return next((d for d in devices
                  if d.get("lastData") and not db.is_air_monitor_device(d)), None)
@@ -577,7 +590,7 @@ def wow_params(cfg: dict, obs: dict, now_utc: _dt.datetime) -> dict:
                      ("baromrelin", "baromin"), (RAIN_LAST_HOUR, "rainin"),
                      ("dailyrainin", "dailyrainin"),
                      ("solarradiation", "solarradiation")):
-        v = _f(obs.get(src))
+        v = finite(obs.get(src))
         if v is not None:
             p[dst] = v
     return p
@@ -621,7 +634,7 @@ def awekas_params(cfg: dict, obs: dict, now_utc: _dt.datetime,
 
     def num(field: str, factor: float = 1.0, offset: float = 0.0,
             digits: int | None = 1) -> str:
-        v = _f(obs.get(field))
+        v = finite(obs.get(field))
         if v is None:
             return ""
         v = (v + offset) * factor
@@ -688,29 +701,29 @@ def owm_measurement(cfg: dict, obs: dict, now_utc: _dt.datetime) -> dict:
         "station_id": str(cfg.get("station_id", "")).strip(),
         "dt": int(now_utc.timestamp()),
     }
-    temp_f = _f(obs.get("tempf"))
+    temp_f = finite(obs.get("tempf"))
     if temp_f is not None:
         m["temperature"] = round((temp_f - 32) * 5 / 9, 2)
-    hum = _f(obs.get("humidity"))
+    hum = finite(obs.get("humidity"))
     if hum is not None:
         m["humidity"] = round(hum)
-    slp = _f(obs.get("baromrelin"))
+    slp = finite(obs.get("baromrelin"))
     if slp is not None:
         # OWM wants hPa, and their field is the station's own pressure.
         m["pressure"] = round(slp * 33.8639, 1)
-    wind = _f(obs.get("windspeedmph"))
+    wind = finite(obs.get("windspeedmph"))
     if wind is not None:
         m["wind_speed"] = round(wind * 0.44704, 2)
-    gust = _f(obs.get("windgustmph"))
+    gust = finite(obs.get("windgustmph"))
     if gust is not None:
         m["wind_gust"] = round(gust * 0.44704, 2)
-    direction = _f(obs.get("winddir"))
+    direction = finite(obs.get("winddir"))
     if direction is not None:
         m["wind_deg"] = round(direction)
-    hourly = _f(obs.get(RAIN_LAST_HOUR))
+    hourly = finite(obs.get(RAIN_LAST_HOUR))
     if hourly is not None:
         m["rain_1h"] = round(hourly * 25.4, 2)
-    dew = _f(obs.get("dewPoint"))
+    dew = finite(obs.get("dewPoint"))
     if dew is not None:
         m["dew_point"] = round((dew - 32) * 5 / 9, 2)
     return m

@@ -34,10 +34,10 @@ and `_ensure_table` should go away.
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
+from .coerce import finite
 
 log = logging.getLogger("zasder.zambretti")
 
@@ -100,16 +100,6 @@ class Call:
     says: str
 
 
-def _num(v: Any) -> float | None:
-    if isinstance(v, bool) or v is None:
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 async def compute_call(mac: str, obs: dict[str, Any] | None) -> Call | None:
     """The slide rule's verdict for one observation, or None.
 
@@ -123,8 +113,8 @@ async def compute_call(mac: str, obs: dict[str, Any] | None) -> Call | None:
     from . import db as dbmod, derived
     if not obs:
         return None
-    slp = _num(obs.get("baromrelin"))
-    obs_ms = _num(obs.get("dateutc"))
+    slp = finite(obs.get("baromrelin"))
+    obs_ms = finite(obs.get("dateutc"))
     if slp is None or obs_ms is None:
         return None
     past = await dbmod.value_at_or_before(
@@ -181,7 +171,7 @@ async def record_today(mac: str, now_ms: int, tz) -> dict[str, Any] | None:
     obs = await dbmod.latest_observation(mac)
     if not obs:
         return None
-    obs_ms = _num(obs.get("dateutc"))
+    obs_ms = finite(obs.get("dateutc"))
     if obs_ms is None or obs_ms < now_ms - FRESH_MS or obs_ms > now_ms + FRESH_MS:
         return None
     if _local(int(obs_ms), tz).date().isoformat() != day:
@@ -225,12 +215,8 @@ async def list_calls(mac: str, days: int) -> list[dict[str, Any]]:
 
 
 def _station_tz():
-    from zoneinfo import ZoneInfo
     from .config import settings
-    try:
-        return ZoneInfo(settings.timezone)
-    except Exception:
-        return timezone.utc
+    return settings.tz
 
 
 async def check(devices: list[dict[str, Any]], now_ms: int) -> None:
@@ -362,7 +348,7 @@ async def scorecard(mac: str, forecast_provider: str,
     forecasts: dict[str, list[tuple[int, float | None]]] = {}
     for r in fc_rows:
         forecasts.setdefault(r["valid_date"], []).append(
-            (int(r["issued_ms"]), _num(r["pop"])))
+            (int(r["issued_ms"]), finite(r["pop"])))
 
     scored = 0
     rain_days = 0

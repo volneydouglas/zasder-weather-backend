@@ -188,26 +188,26 @@ def public(client, monkeypatch):
 
 
 def test_the_public_page_shows_the_rings_on_the_published_point(public):
-    from app import main as M
+    from app.routers import public as _pub
     now = int(time.time() * 1000)
     _storm(public, now)
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     r = public.get("/embed")
     html = r.text
     assert 'class="chart chart-lightning"' in html and "Lightning</span>" in html
     assert "lt-plain" in html, "map sharing off: no basemap"
     assert "tile.openstreetmap.org" in r.headers["content-security-policy"]
     public.put("/api/map", headers=H, json={"enabled": True, "location_precision": "exact"})
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     html = public.get("/embed").text
     assert 'src="https://tile.openstreetmap.org/' in html
 
 
 def test_a_quiet_detector_gets_the_chip_but_no_card(public):
-    from app import main as M
+    from app.routers import public as _pub
     now = int(time.time() * 1000)
     _post(public, now - 60_000, hour=0)
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     html = public.get("/embed").text
     assert "Clear" in html and 'class="chart chart-lightning"' not in html
 
@@ -216,13 +216,14 @@ def test_a_quiet_detector_gets_the_chip_but_no_card(public):
 
 def test_a_station_on_the_map_links_to_its_pin_and_one_off_it_does_not(public):
     from app import main as M, map_beacon as mb
+    from app.routers import public as _pub
     import asyncio
     now = int(time.time() * 1000)
     _post(public, now - 60_000, hour=0)
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     assert "On the station map" not in public.get("/embed").text
     public.put("/api/map", headers=H, json={"enabled": True, "location_precision": "city"})
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     html = public.get("/embed").text
     sid = mb.station_id(asyncio.run(M.ensure_server_id()), MAC)
     assert f'href="https://maps.zasder.com/?station={sid}"' in html
@@ -230,7 +231,7 @@ def test_a_station_on_the_map_links_to_its_pin_and_one_off_it_does_not(public):
     # The link names the pin, never the station's MAC or coordinates.
     assert MAC not in html and str(LAT) not in html
     public.put("/api/map", headers=H, json={"enabled": False})
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     assert "On the station map" not in public.get("/embed").text
 
 

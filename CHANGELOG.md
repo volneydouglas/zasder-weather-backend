@@ -8,6 +8,78 @@ The running version is shown on the status page and at `GET /api/version`;
 the backend checks GitHub daily and shows an "update available" banner
 (disable with `UPDATE_CHECK=0`). To upgrade, run `bin/upgrade.sh`.
 
+## [2.9.0] — 2026-12-23
+
+Updating from 2.8 needs no steps. Your readings, stations, alert rules,
+links and settings stay as they are.
+
+### Added
+- **An alert rule can keep a season.** Give a rule two dates and it is
+  only judged between them, every year. A season can cross the new year.
+  Outside it the rule stays in your list and sends nothing.
+- **Seasonal heads-ups.** A reminder tied to the time of year. The first
+  preset is winter storage for a robot mower.
+- **Replace on import.** A CSV import can replace what a station has
+  stored between the file's first and last reading, for a file that went
+  in with the wrong units. Nothing is removed until the whole file has
+  been read, and a US file whose temperatures look like °C says so first.
+- **A week of hourly forecast.** `/api/forecast/hourly` answers up to 168
+  hours (72 before) and adds the chance of rain, the sky, the wind
+  direction and day or night, so the apps can open a forecast day to its
+  hours.
+- **Copy diagnostics.** `GET /api/diagnostics` gathers what a support
+  question usually needs: version, database, disk, each source's health
+  and the end of the log, with tokens and keys removed. Settings are
+  listed by name, not by value, apart from the timezone and a few on/off
+  switches. It needs the owner's token.
+- **Rain for the week, the month and the year on the station display,**
+  and a 24-hour wind rose in the display's data.
+
+### Changed
+- **The station display refreshes every 10 seconds** (30 before). A
+  display that is already open needs one reload.
+- **UV with no sun behind it is dropped.** A UV of 5 or more beside less
+  than 100 W/m² of sun, or 2 or more in the dark, is a sensor glitch and
+  no longer reaches your records. Only the UV value is dropped, it is
+  counted under Sensor checks, and a station whose solar sensor is not
+  working is left alone. `INGEST_UV_SOLAR_GUARD=false` turns it off. The
+  idea came from a user of the project.
+- **A gauge that only sends a lifetime counter** no longer shows that
+  counter as the year's rain. When the year is not known it is empty, and
+  the counter stays in the total.
+
+### Fixed
+- **The Weather Company forecast no longer uses up its daily allowance.**
+  One answer is shared for 15 minutes by everything that asks, and after
+  a refusal the server waits 10 minutes before it asks again.
+- **An emptied field stays empty.** Clearing a station ID or a name under
+  Data & Integrations now clears it on the server.
+- **Davis and Tempest setup names your stations.** Keys saved without a
+  station ID used to say "saved" while nothing was read. The check now
+  says a station is still needed and lists the ones on the account.
+- **A Govee device added later is found** within the hour, without a
+  restart.
+- **The station display's "Today" is today.** During a forecast outage, or
+  just after midnight, the first day shown could be yesterday's.
+- **Rain on a day that is part live and part imported adds up** in the
+  readings too, not only in the day's total, so rebuilding the records
+  keeps it.
+- **An upgrade that is interrupted picks up where it left off.** A server
+  stopped in the middle of its first start on a new version could skip
+  copying some older battery, soil, leak and storm details into the
+  records. No reading was lost.
+- **A station whose ID is not a MAC address can place its own pin** on
+  the station map. The WeeWX extension's default ID, `weewx`, was refused
+  with "the shared station has no location to measure from".
+- **A new crawlspace sensor starts fresh.** Choosing another sensor kept
+  the last one's "already told you", so a place that was already below the
+  level stayed silent.
+- **A revoked station display stays revoked.** A slow older answer could
+  draw readings over "This display link no longer works".
+- **A Docker update you asked for is no longer dropped in silence.** On
+  rare occasions `upgrade.sh --request` stopped while reading the request,
+  with no message and no update.
+
 ## [2.8.2] — 2026-11-12
 
 A Vantage Vue behind a WeatherLink Live is a station again. The Davis cloud poller recognised the ISS by two sensor type numbers, the Vantage Pro2's as the 6313 console reports it, so a Vue's record came through as "no ISS data" and the server recorded success with zero rows: keys right, station id right, a green check in the app, and no station, silently. The ISS is now recognised by its data structure (WeatherLink Live local, WeatherLink Live cloud, console) or, failing that, by its fields, and a WeatherLink Live record's rain, which arrives as bucket-tip counts with a rain size code, is converted to inches like the LAN poller already did. When nothing is recognised the log says what the station did send, once an hour, instead of a debug line nobody sees. Reported by a Vantage Vue owner on 2026-11-12.

@@ -33,7 +33,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from . import db
-from .config import settings
+from . import config
 
 log = logging.getLogger("nowcast")
 
@@ -288,8 +288,15 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int,
     if prev_start and abs(start_ms - prev_start) < 45 * 60_000:
         return
 
+    # Asked again at the point of sending: the storm-watch button opens an
+    # episode from a request, outside the monitor tick, so one can open
+    # while the forecast above is being fetched (CodeRabbit, PR #154).
+    # This narrows the window to the lines below; it cannot close it.
+    if await _storm_open(devices):
+        return
+
     name = d.get("name") or d.get("mac") or "Your station"
-    title, body = build_message(name, start_ms, total_mm, settings.timezone, now_ms=now_ms)
+    title, body = build_message(name, start_ms, total_mm, config.settings.timezone, now_ms=now_ms)
     if await deliver(cfg, f"[Zasder Weather] {title}", body, title, body,
                      email_ok=cfg.email_scope == "all"):
         await db.set_kv(_KV_STATE, json.dumps(

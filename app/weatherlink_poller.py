@@ -27,7 +27,7 @@ import logging
 from typing import Any
 
 from . import ingest
-from .config import settings
+from . import config
 from . import source_status
 from .weatherlink_client import WeatherLinkClient
 
@@ -69,11 +69,14 @@ SENSOR_TYPE_BAROM   = 242      # 6313 built-in barometer
 # temperature, humidity, wind, rain, solar and UV wins, a known ISS
 # sensor_type breaks a tie, and the lowest transmitter id breaks the
 # rest, so the slot never goes to whichever record happened to come first.
+# Temperature is one of the six and nothing more: an ISS whose thermometer
+# has failed is still the ISS, and still names the device.
 ISS_STRUCTURE_TYPES    = {10, 23}
 BAROM_STRUCTURE_TYPES  = {19}
 INDOOR_STRUCTURE_TYPES = {21}
 _ISS_SHAPE_KEYS = ("wind_speed_last", "wind_speed_avg_last_2_min",
-                   "rain_rate_last", "rainfall_daily", "rainfall_day_in")
+                   "rain_rate_last", "rainfall_daily", "rainfall_day_in",
+                   "rainfall_daily_in")
 _ISS_SCORE_KEYS = (("temp",), ("hum",),
                    ("wind_speed_last", "wind_speed_avg_last_2_min"),
                    ("rainfall_daily", "rainfall_day_in", "rainfall_daily_in"),
@@ -175,13 +178,15 @@ def build_payload(station: dict[str, Any],
         elif kind == "barom" and (not barom_data or r.get("bar_sea_level") is not None):
             barom_data = r
     if candidates:
-        # Eligibility first, then the score: a record without a temperature
-        # is not the ISS whatever else it carries, so it must not win the
-        # slot and then be rejected with the rest unconsidered (CodeRabbit,
-        # PR #153). With no temperature anywhere, the best of what there
-        # is still goes through, as before.
-        with_temp = [s for s in candidates if s["data"][0].get("temp") is not None]
-        best = max(with_temp or candidates, key=iss_score)
+        # The richest record is the ISS, with or without a temperature
+        # (CodeRabbit, PR #154). 2.8.2 put temperature first, because a
+        # record without one was then rejected and took the poll down; it
+        # no longer is, and temperature-first had a worse failure: an ISS
+        # whose thermometer failed lost the slot to an auxiliary
+        # temperature transmitter, whose id renamed the DEVICE and whose
+        # record has no wind or rain. The reading goes through without a
+        # temperature; absent stays absent.
+        best = max(candidates, key=iss_score)
         r = best["data"][0]
         iss_data = r
         # The console spells the transmitter `tx_id`; a WeatherLink Live
@@ -264,7 +269,7 @@ def build_payload(station: dict[str, Any],
         # ISS reports the actual year-to-date total, not just rain
         # since pairing. (Davis cloud's rainfall_year_in resets to 0
         # at install + only counts new tips from then on.)
-        rain["yearly_in"] = yearly + settings.weatherlink_yearly_rain_baseline_in
+        rain["yearly_in"] = yearly + config.settings.weatherlink_yearly_rain_baseline_in
     # Davis cloud reports daily + hourly directly. Setting them here
     # explicitly stops backend/app/main.py:get_current() from invoking
     # its rain-rollup enrichment (which would otherwise compute
@@ -301,8 +306,8 @@ def build_payload(station: dict[str, Any],
     payload: dict[str, Any] = {
         "device": {
             "id":       _synth_mac(tx_id),
-            "name":     settings.weatherlink_name or station.get("station_name"),
-            "location": settings.weatherlink_location
+            "name":     config.settings.weatherlink_name or station.get("station_name"),
+            "location": config.settings.weatherlink_location
                         or (f"{station.get('city')}" if station.get("city") else None),
         },
         "timestamp_utc": ts_iso,

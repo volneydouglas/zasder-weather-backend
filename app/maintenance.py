@@ -1083,8 +1083,7 @@ def thin_history(apply: bool = False, db_path: str | None = None,
     itself needs a VACUUM, which wants free disk equal to the database and
     is deliberately left to the operator.
     """
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
+    from datetime import datetime
 
     detail_days = settings.history_detail_days if detail_days is None else detail_days
     keep_minutes = (settings.history_keep_interval_minutes
@@ -1106,10 +1105,7 @@ def thin_history(apply: bool = False, db_path: str | None = None,
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
     bucket_ms = keep_minutes * 60_000
 
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
+    tz = settings.tz
     # Cutoff: local midnight at the start of the retention window — only
     # complete local days age out, so the watermark is always a day edge.
     local_cut = datetime.fromtimestamp(
@@ -1365,14 +1361,9 @@ def next_thin_window_start(now_local, start_hhmm: str):
 def seconds_until_thin_window(start_hhmm: str, tz=None) -> float:
     """Seconds from now (station-local clock via db._now_local) to the next
     window start. Always > 0."""
-    from datetime import timezone
-    from zoneinfo import ZoneInfo
     from . import db as _db
     if tz is None:
-        try:
-            tz = ZoneInfo(settings.timezone)
-        except Exception:
-            tz = timezone.utc
+        tz = settings.tz
     now_local = _db._now_local(tz)
     nxt = next_thin_window_start(now_local, start_hhmm)
     return max((nxt - now_local).total_seconds(), 1.0)
@@ -1385,8 +1376,7 @@ def _run_thin_night_pass(eff: dict, db_path: str | None = None) -> dict:
     destructive, bigger win), then the JSON trim with whatever minutes
     remain — ONE deadline for both, one progress document, one summary
     line. 0 minutes = off; both retention knobs 0 = off."""
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
+    from datetime import datetime
 
     minutes = int(eff.get("thin_window_minutes") or 0)
     detail_days = int(eff.get("detail_days") or 0)
@@ -1447,10 +1437,7 @@ def _run_thin_night_pass(eff: dict, db_path: str | None = None) -> dict:
     finally:
         conn.close()
 
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
+    tz = settings.tz
 
     def day(ms):
         return datetime.fromtimestamp(ms / 1000, tz).date().isoformat()
@@ -1900,8 +1887,7 @@ def trim_json(apply: bool = False, db_path: str | None = None,
     window. `deadline` is the night's budget (shared with thin_history by
     run_thin_night). Its state rides the `thin_progress` document under
     "trim"."""
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
+    from datetime import datetime
 
     json_days = (settings.history_json_detail_days
                  if json_days is None else json_days)
@@ -1914,10 +1900,7 @@ def trim_json(apply: bool = False, db_path: str | None = None,
 
     path = db_path or settings.database_path
     now_ms = int(time.time() * 1000) if now_ms is None else now_ms
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
+    tz = settings.tz
     local_cut = datetime.fromtimestamp(
         (now_ms - json_days * 86_400_000) / 1000, tz)
     cutoff_ms = int(local_cut.replace(hour=0, minute=0, second=0,
@@ -2043,3 +2026,11 @@ def trim_json(apply: bool = False, db_path: str | None = None,
                 "rows_covered": covered, "minutes": minutes}
     finally:
         conn.close()
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _IN_FLIGHT
+    _IN_FLIGHT = None

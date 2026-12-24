@@ -197,7 +197,6 @@ def test_ingest_indoor_block_flows_through(client):
     assert obs["humidityin"] == 41
     assert obs["baromrelin"] == 28.47
 
-
 # ───────────────── PR2: security headers + malformed input handling ─────────────────
 
 def test_security_headers_present_on_status(client):
@@ -230,7 +229,6 @@ def test_discovery_rejects_malformed_json(client):
                              "Content-Type": "application/json"},
                     content='{bad')
     assert r.status_code == 400
-
 
 def test_aw_configured_rejects_placeholder_values(monkeypatch, temp_env):
     """`aw_configured` should be False for the literal placeholder string
@@ -1869,6 +1867,40 @@ def test_public_dashboard_explicit_mac_selects_station(client, monkeypatch):
     assert 'class="cc-name">Crestview SDR' not in page     # other one filtered out
 
 
+def test_a_selection_that_matches_no_station_publishes_none(client, monkeypatch):
+    """An explicit selection is the owner's whole answer. One that matches
+    no device (the selected station was removed, or the MAC was mistyped)
+    used to fall back to the primary station and publish a station the
+    owner never chose (CodeRabbit, PR #152). Only an UNSET selection means
+    the primary."""
+    import datetime as _dt
+    from app.config import settings
+    from app.routers import public
+    monkeypatch.setattr(settings, "public_dashboard", True)
+    ts = (_dt.datetime.now(_dt.timezone.utc)
+          - _dt.timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for dev_id, name in (("AABBCCDDEEFF", "Crestview SDR"),
+                         ("5D5D05000001", "Davis Vantage Pro 2")):
+        client.post("/ingest/custom",
+                    headers={"Authorization": "Bearer test-ingest-token"},
+                    json={"device": {"id": dev_id, "name": name},
+                          "timestamp_utc": ts,
+                          "outdoor": {"tempf": 80.0, "humidity": 40},
+                          "wind": {"speed_mph": 3}, "rain": {},
+                          "pressure": {"relative_inhg": 29.9}, "source": "test"})
+    devices = [{"mac": "AA:BB:CC:DD:EE:FF"}, {"mac": "5D:5D:05:00:00:01"}]
+    pick = lambda sel: public._public_macs(devices, {"macs": sel})   # noqa: E731
+    assert pick("11:22:33:44:55:66") == []
+    assert pick("112233445566, 5d5d05000001") == ["5D:5D:05:00:00:01"]
+    assert pick(None) == ["AA:BB:CC:DD:EE:FF"] and pick("  ") == ["AA:BB:CC:DD:EE:FF"]
+    assert pick("all") == ["AA:BB:CC:DD:EE:FF", "5D:5D:05:00:00:01"]
+
+    monkeypatch.setattr(settings, "public_dashboard_macs", "11:22:33:44:55:66")
+    page = client.get("/").text
+    assert 'class="cc-name"' not in page, "a station nobody selected was published"
+    assert "No station data yet." in page
+
+
 def test_public_dashboard_csv_order_is_page_order(client, monkeypatch):
     """The macs CSV's order IS the render order — the app's sharing screen
     writes it in the user's chosen ranking. The old selector filtered the
@@ -1930,8 +1962,8 @@ def test_public_dashboard_compare_block_leads_multi_station_pages(client, monkey
     # Second station arrives; select both.
     post("5D5D05000001", "Davis Vantage Pro 2", 91.0)
     monkeypatch.setattr(settings, "public_dashboard_macs", "all")
-    from app import main as _m
-    _m._PUBLIC_DASH_CACHE = None            # bust the ~100s page cache
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None            # bust the ~100s page cache
     page = client.get("/").text
     assert "Side by side" in page
     # The block leads: before the first per-station header.
@@ -2524,16 +2556,16 @@ def test_records_concurrent_callers_all_get_data(client):
     """Concurrent callers must WAIT for the in-flight compute. The old dedupe
     short-circuited to {} and handed them a 200 with an empty body."""
     import asyncio
-    from app import main as _m
+    from app import readings
     client.post("/ingest/custom",
                 headers={"Authorization": "Bearer test-ingest-token"},
                 json={"device": {"id": "AABBCCDDEEFF"},
                       "timestamp_utc": "2026-07-20T00:00:00Z",
                       "outdoor": {"tempf": 88.0}, "source": "test"})
-    _m._RECORDS_CACHE.clear()
+    readings._RECORDS_CACHE.clear()
 
     async def three():
-        return await asyncio.gather(*[_m._cached_records("AA:BB:CC:DD:EE:FF")
+        return await asyncio.gather(*[readings._cached_records("AA:BB:CC:DD:EE:FF")
                                       for _ in range(3)])
     results = asyncio.run(three())
     assert all(r.get("periods") for r in results), \
@@ -2547,9 +2579,9 @@ def test_public_dashboard_concurrent_misses_build_once(client, monkeypatch):
     aggregation per device — on the only unauthenticated compute path.
     """
     import asyncio
-    from app import main as _m
-    _m._PUBLIC_DASH_CACHE = None
-    _m._PUBLIC_DASH_LOCK = None
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_LOCK = None
     builds = 0
 
     async def _slow_build(devices, now_ms):
@@ -2557,11 +2589,11 @@ def test_public_dashboard_concurrent_misses_build_once(client, monkeypatch):
         builds += 1
         await asyncio.sleep(0.05)       # hold the build in flight
         return "<div>dash</div>"
-    monkeypatch.setattr(_m, "_build_public_dashboard", _slow_build)
+    monkeypatch.setattr(_pub, "_build_public_dashboard", _slow_build)
 
     async def burst():
         return await asyncio.gather(
-            *[_m._cached_public_dashboard([{"mac": "AA:BB:CC:DD:EE:FF"}], 0)
+            *[_pub._cached_public_dashboard([{"mac": "AA:BB:CC:DD:EE:FF"}], 0)
               for _ in range(5)])
     results = asyncio.run(burst())
     assert builds == 1, f"cache stampede: {builds} concurrent builds"
@@ -2569,22 +2601,22 @@ def test_public_dashboard_concurrent_misses_build_once(client, monkeypatch):
 
 
 def test_records_unknown_mac_404s_and_is_not_cached(client):
-    from app import main as _m
-    _m._RECORDS_CACHE.clear()
+    from app import readings
+    readings._RECORDS_CACHE.clear()
     r = client.get("/api/devices/DE:AD:BE:EF:00:01/records",
                    headers={"Authorization": "Bearer test-api-token"})
     assert r.status_code == 404
-    assert _m._RECORDS_CACHE == {}          # no unbounded growth on bogus MACs
+    assert readings._RECORDS_CACHE == {}    # no unbounded growth on bogus MACs
 
 def test_records_cache_is_bounded(client):
     """Even if entries are added directly, the cache must not grow forever."""
-    from app import main as _m
-    _m._RECORDS_CACHE.clear()
+    from app import readings
+    readings._RECORDS_CACHE.clear()
     import time as _t
-    for i in range(_m._RECORDS_MAX_ENTRIES + 20):
-        _m._RECORDS_CACHE[f"MAC{i}"] = (_t.time(), {"periods": {}})
-    _m._prune_records_cache()
-    assert len(_m._RECORDS_CACHE) <= _m._RECORDS_MAX_ENTRIES
+    for i in range(readings._RECORDS_MAX_ENTRIES + 20):
+        readings._RECORDS_CACHE[f"MAC{i}"] = (_t.time(), {"periods": {}})
+    readings._prune_records_cache()
+    assert len(readings._RECORDS_CACHE) <= readings._RECORDS_MAX_ENTRIES
 
 def test_metrics_masks_mac(client, monkeypatch):
     """/metrics is open when enabled — it must mask MACs like the status page."""
@@ -2965,15 +2997,16 @@ def test_history_write_throttle_exact_interval_boundary(client, monkeypatch):
 def test_reviewer_token_rejected_on_discovery_reads(client):
     """GET /api/discoveries is gated on the PRIMARY token only — the RF survey
     is not part of the weather views a demo/reviewer token needs. A refactor
-    to require_token (read set) would silently hand it to the demo token."""
+    to require_token (read set) would silently hand it to the demo token.
+    (The meter reads have the same rule: tests/private/test_meter.py.)"""
     ih = {"Authorization": "Bearer test-ingest-token"}
     client.post("/ingest/discovery", headers=ih,
                 json={"model": "TPMS-Toyota", "id": 7})
     for path in ("/api/discoveries",):
         r = client.get(path, headers=REVIEWER)
-        # 401 here, not 403: meter/discovery reads gate on the primary token via
-        # a dep that does not special-case the reviewer token (by design —
-        # these routes are invisible to it, not "insufficient permission").
+        # 401 here, not 403: discovery reads gate on the primary token via a
+        # dep that does not special-case the reviewer token (by design —
+        # the route is invisible to it, not "insufficient permission").
         assert r.status_code == 401, f"reviewer GET {path} → {r.status_code}"
         r = client.get(path, headers=WRITER)
         assert r.status_code == 200, f"primary GET {path} → {r.status_code}"
@@ -3313,8 +3346,8 @@ def test_public_dashboard_place_label_is_typed_not_derived(client, monkeypatch):
     assert "Secret House" not in page
 
     monkeypatch.setattr(settings, "public_dashboard_location", "Chandler, AZ")
-    from app import main as _m
-    _m._PUBLIC_DASH_CACHE = None            # bust the page cache
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None            # bust the page cache
     page = client.get("/").text
     assert "Chandler, AZ" in page and 'class="cc-loc"' in page
     assert "Secret House" not in page
@@ -3399,8 +3432,8 @@ def test_embed_page_is_framable_and_gated(client, monkeypatch):
                       "outdoor": {"tempf": 88.0}, "source": "test"})
     # The 100s dashboard cache may hold the pre-ingest build — reset it the
     # same way the conftest does between tests.
-    from app import main as m
-    m._PUBLIC_DASH_CACHE = None
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None
 
     r = client.get("/embed")
     assert r.status_code == 200
@@ -3430,8 +3463,8 @@ def test_inline_scripts_are_csp_hash_allowed(client, monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "public_dashboard", True)
-    from app import main as m
-    m._PUBLIC_DASH_CACHE = None
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None
 
     for path in ("/embed", "/", "/status"):
         r = client.get(path)
@@ -3545,8 +3578,8 @@ def test_embed_theme_param_and_tokenized_pages(client, monkeypatch):
                 json={"device": {"id": "AABBCCDD0E05", "name": "Themed"},
                       "timestamp_utc": ts,
                       "outdoor": {"tempf": 90.0}, "source": "test"})
-    from app import main as m
-    m._PUBLIC_DASH_CACHE = None
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None
 
     plain = client.get("/embed").text
     assert '<html lang="en">' in plain          # auto: no data-theme attr
@@ -3722,8 +3755,8 @@ def test_public_dashboard_right_now_strip(client, monkeypatch):
     post("AABBCCDDEEFF", "Chandler Tempest", 1,
          {"tempf": 105.0, "humidity": 22})
     monkeypatch.setattr(settings, "public_dashboard_macs", "all")
-    from app import main as _m
-    _m._PUBLIC_DASH_CACHE = None
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None
     page = client.get("/").text
     strip = page[page.find("RIGHT NOW"):page.find("Side by side")]
     assert "RIGHT NOW" in page
@@ -4142,7 +4175,7 @@ def test_embed_height_follows_content_not_the_frame(client):
     taller than its content; the posted height must be the content's."""
     import json, shutil, subprocess
     import pytest
-    from app.main import _EMBED_HEIGHT_SCRIPT
+    from app.routers.public import EMBED_HEIGHT_SCRIPT
     node = shutil.which("node")
     if node is None:
         pytest.skip("node not installed")
@@ -4169,7 +4202,7 @@ def test_embed_height_follows_content_not_the_frame(client):
     global.setInterval = function () { return 0; };
     global.clearInterval = function () {};
     with (global) {
-    """ + _EMBED_HEIGHT_SCRIPT + """
+    """ + EMBED_HEIGHT_SCRIPT + """
     }
     // The records strip arrives on a later rebuild: the content grows and
     // the reporter must say so at once, not a minute later on the timer.
@@ -4255,7 +4288,7 @@ def test_public_dashboard_serves_stale_while_revalidating(client, monkeypatch):
     Between the TTL and the stale ceiling the old page must return
     immediately (no await on the build) while ONE background task rebuilds."""
     import time as _time
-    from app import main as _m
+    from app.routers import public as _pub
     from app.config import settings
     monkeypatch.setattr(settings, "public_dashboard", True)
 
@@ -4265,20 +4298,20 @@ def test_public_dashboard_serves_stale_while_revalidating(client, monkeypatch):
         builds.append(now_ms)
         return f"<html>build-{len(builds)}</html>"
 
-    monkeypatch.setattr(_m, "_build_public_dashboard", fake_build)
+    monkeypatch.setattr(_pub, "_build_public_dashboard", fake_build)
     # Seed a cache entry that is past the TTL but inside the stale ceiling.
-    stale_at = _time.time() - _m._PUBLIC_DASH_TTL_S - 5
-    _m._PUBLIC_DASH_CACHE = (stale_at, "<html>stale-page</html>", _policy_gen())
+    stale_at = _time.time() - _pub._PUBLIC_DASH_TTL_S - 5
+    _pub._PUBLIC_DASH_CACHE = (stale_at, "<html>stale-page</html>", _policy_gen())
 
     page = client.get("/embed").text
     assert "stale-page" in page, \
         "stale-but-serveable cache must be returned instantly"
     # The rebuild runs on the TestClient's loop behind the response; it
     # reads the station list first (PR #92), so wait for it to land.
-    _wait_for(lambda: builds and _m._PUBLIC_DASH_REFRESHING is False)
+    _wait_for(lambda: builds and _pub._PUBLIC_DASH_REFRESHING is False)
     assert builds, "no background rebuild was scheduled"
-    assert _m._PUBLIC_DASH_CACHE[1] == "<html>build-1</html>"
-    assert _m._PUBLIC_DASH_REFRESHING is False
+    assert _pub._PUBLIC_DASH_CACHE[1] == "<html>build-1</html>"
+    assert _pub._PUBLIC_DASH_REFRESHING is False
 
     # Next request is a fresh hit on the rebuilt cache: no further builds.
     page2 = client.get("/embed").text
@@ -4293,7 +4326,7 @@ def test_quarter_hour_old_embed_still_serves_instantly(client, monkeypatch):
     9:49pm, loaded on the 9:50 retry. The page says "updated Xm ago" and
     auto-refreshes, so hours-old-but-instant beats fresh-but-blank."""
     import time as _time
-    from app import main as _m
+    from app.routers import public as _pub
     from app.config import settings
     monkeypatch.setattr(settings, "public_dashboard", True)
 
@@ -4303,9 +4336,9 @@ def test_quarter_hour_old_embed_still_serves_instantly(client, monkeypatch):
         builds.append(now_ms)
         return "<html>rebuilt</html>"
 
-    monkeypatch.setattr(_m, "_build_public_dashboard", fake_build)
+    monkeypatch.setattr(_pub, "_build_public_dashboard", fake_build)
     twenty_min = _time.time() - 20 * 60
-    _m._PUBLIC_DASH_CACHE = (twenty_min, "<html>stale-20m</html>", _policy_gen())
+    _pub._PUBLIC_DASH_CACHE = (twenty_min, "<html>stale-20m</html>", _policy_gen())
 
     page = client.get("/embed").text
     assert "stale-20m" in page, \
@@ -4319,16 +4352,16 @@ def test_public_dashboard_blocks_past_stale_ceiling(client, monkeypatch):
     visit after a restart) the request blocks on a fresh build exactly
     like a cold start."""
     import time as _time
-    from app import main as _m
+    from app.routers import public as _pub
     from app.config import settings
     monkeypatch.setattr(settings, "public_dashboard", True)
 
     async def fake_build(devices, now_ms):
         return "<html>fresh</html>"
 
-    monkeypatch.setattr(_m, "_build_public_dashboard", fake_build)
-    ancient = _time.time() - _m._PUBLIC_DASH_STALE_MAX_S - 1
-    _m._PUBLIC_DASH_CACHE = (ancient, "<html>ancient</html>", _policy_gen())
+    monkeypatch.setattr(_pub, "_build_public_dashboard", fake_build)
+    ancient = _time.time() - _pub._PUBLIC_DASH_STALE_MAX_S - 1
+    _pub._PUBLIC_DASH_CACHE = (ancient, "<html>ancient</html>", _policy_gen())
 
     page = client.get("/embed").text
     assert "fresh" in page and "ancient" not in page, \
@@ -4340,7 +4373,7 @@ def test_public_dashboard_single_background_refresh(client, monkeypatch):
     flag, not the lock, is the gate, so stale requests never queue behind
     the build they exist to avoid."""
     import time as _time
-    from app import main as _m
+    from app.routers import public as _pub
     from app.config import settings
     monkeypatch.setattr(settings, "public_dashboard", True)
 
@@ -4350,17 +4383,17 @@ def test_public_dashboard_single_background_refresh(client, monkeypatch):
         builds.append(now_ms)
         return "<html>rebuilt</html>"
 
-    monkeypatch.setattr(_m, "_build_public_dashboard", fake_build)
-    stale_at = _time.time() - _m._PUBLIC_DASH_TTL_S - 5
-    _m._PUBLIC_DASH_CACHE = (stale_at, "<html>stale</html>", _policy_gen())
+    monkeypatch.setattr(_pub, "_build_public_dashboard", fake_build)
+    stale_at = _time.time() - _pub._PUBLIC_DASH_TTL_S - 5
+    _pub._PUBLIC_DASH_CACHE = (stale_at, "<html>stale</html>", _policy_gen())
     # Simulate the burst: mark a refresh already in flight, then hit again.
-    _m._PUBLIC_DASH_REFRESHING = True
+    _pub._PUBLIC_DASH_REFRESHING = True
     try:
         page = client.get("/embed").text
         assert "stale" in page
         assert builds == [], "second stale hit must not schedule a second build"
     finally:
-        _m._PUBLIC_DASH_REFRESHING = False
+        _pub._PUBLIC_DASH_REFRESHING = False
 
 
 def test_corner_spinner_on_public_pages(client, monkeypatch):

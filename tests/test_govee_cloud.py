@@ -470,3 +470,126 @@ def test_discovery_keeps_thermometers_and_air_monitors(temp_env, monkeypatch):
     asyncio.run(run())
     assert sorted(p["device"]["id"][:6] for p in posted) == ["5D5D08", "5D5D09"]
     del db
+
+
+def test_a_device_added_to_the_account_later_is_found_within_the_hour(temp_env, monkeypatch):
+    """2.9: the poller listed the account once and never again while it had
+    a device to poll, so a second sensor only appeared after a save of the
+    Integrations page. It lists again every RELIST_AFTER_S, and not sooner."""
+    db = _fresh_db(temp_env)
+    from app import govee_cloud_poller as gcp
+    posted: list[dict] = []
+
+    async def fake_ingest(payload):
+        posted.append(payload)
+        return {"ok": True, "inserted": 1}
+    monkeypatch.setattr(gcp.ingest, "_do_ingest", fake_ingest)
+    fake = FakeClient([LISTING], {DEV_ID: state(), THERMO_ID: thermo_state()})
+    poller = gcp.GoveeCloudPoller(fake, 60)
+    # A clock the test owns. Winding `_last_discover_mono` back instead
+    # went negative on a machine up for less than ten minutes (a fresh CI
+    # runner), which is the poller's "never listed" mark, so it listed at
+    # once and this test failed there (CodeRabbit, PR #156).
+    clock = {"t": 50.0}
+    monkeypatch.setattr(gcp.time, "monotonic", lambda: clock["t"])
+
+    async def run():
+        for _ in range(4):
+            await poller._tick()
+        assert fake.calls.count("list") == 1, "nothing missing: no listing per tick"
+        fake.listings.append(THERMO)
+        clock["t"] += gcp.REDISCOVER_AFTER_S + 1
+        await poller._tick()
+        assert fake.calls.count("list") == 1, "ten minutes is the UNRESOLVED clock, not this one"
+        assert list(poller._devices) == [DEV_ID]
+        clock["t"] += gcp.RELIST_AFTER_S - gcp.REDISCOVER_AFTER_S - 2
+        await poller._tick()
+        assert fake.calls.count("list") == 1, "one second short of the hour"
+        clock["t"] += 1
+        await poller._tick()
+        assert fake.calls.count("list") == 2
+        assert sorted(poller._devices) == sorted([DEV_ID, THERMO_ID])
+    asyncio.run(run())
+    assert "5D5D09" in {p["device"]["id"][:6] for p in posted}
+    del db
+
+
+def test_a_failed_relisting_keeps_the_devices_already_known(temp_env, monkeypatch):
+    """The hourly listing must not cost a working device: a listing that
+    raises says nothing about the account, so the known devices are polled
+    on and the source stays healthy. A poller with nothing yet still
+    records the empty result, as before."""
+    db = _fresh_db(temp_env)
+    from app import govee_cloud_poller as gcp, source_status
+    posted: list[dict] = []
+
+    async def fake_ingest(payload):
+        posted.append(payload)
+        return {"ok": True, "inserted": 1}
+    monkeypatch.setattr(gcp.ingest, "_do_ingest", fake_ingest)
+
+    class Flaky(FakeClient):
+        down = False
+
+        async def list_devices(self):
+            self.calls.append("list")
+            if self.down:
+                raise RuntimeError("govee 503")
+            return self.listings
+    fake = Flaky([LISTING], {DEV_ID: state()})
+    # A typed id: the old code resolved it against the EMPTY failed listing
+    # and turned a working monitor into "not on this account".
+    poller = gcp.GoveeCloudPoller(fake, 60, DEV_ID, None)
+
+    async def run():
+        await poller._tick()
+        assert list(poller._devices) == [DEV_ID] and len(posted) == 1
+        fake.down = True
+        fake.states[DEV_ID] = state(co2=700)
+        poller._last_discover_mono -= gcp.RELIST_AFTER_S + 1
+        await poller._tick()
+        assert fake.calls.count("list") == 2
+        assert list(poller._devices) == [DEV_ID] and poller._unresolved == []
+        assert len(posted) == 2
+        st = next(r for r in source_status.snapshot() if r["name"] == gcp.SOURCE)
+        assert st["consecutive_failures"] == 0
+        await poller._tick()
+        assert fake.calls.count("list") == 2, "the failed listing still moved the clock"
+    asyncio.run(run())
+    del db
+
+
+@pytest.mark.parametrize("typed", [None, THERMO_ID])
+def test_one_short_listing_does_not_stop_a_working_sensor(temp_env, monkeypatch, typed):
+    """2.9 pre-release review: the hourly listing replaced the known devices
+    with whatever came back, so one answer that left a sensor out stopped
+    its readings until the next. It is dropped once two listings in a row
+    leave it out, and one that lists it again starts the count over."""
+    db = _fresh_db(temp_env)
+    from app import govee_cloud_poller as gcp
+    posted: list[str] = []
+
+    async def fake_ingest(payload):
+        posted.append(payload["device"]["id"])
+        return {"ok": True, "inserted": 1}
+    monkeypatch.setattr(gcp.ingest, "_do_ingest", fake_ingest)
+    fake = FakeClient([LISTING, THERMO], {DEV_ID: state(), THERMO_ID: thermo_state()})
+    poller = gcp.GoveeCloudPoller(fake, 60, typed)
+
+    async def listing(devices):
+        fake.listings = devices
+        await poller._discover()
+
+    async def run():
+        await poller._discover()
+        assert THERMO_ID in poller._devices
+        for short in ([LISTING], []):
+            await listing(short)
+            assert THERMO_ID in poller._devices and poller._unresolved == []
+            await listing([LISTING, THERMO])
+        await listing([LISTING])
+        await listing([LISTING])
+        assert THERMO_ID not in poller._devices
+        assert poller._unresolved == ([THERMO_ID] if typed else [])
+    asyncio.run(run())
+    del db

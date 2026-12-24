@@ -27,10 +27,10 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 from typing import Any
 
 from . import db
+from .coerce import finite
 
 log = logging.getLogger("lightning")
 
@@ -39,14 +39,6 @@ _ALL_CLEAR_MS = 30 * 60_000
 _CLOSER_MI = 2.0
 # And never more often than this, even for closing storms.
 _MIN_REALERT_MS = 5 * 60_000
-
-
-def _f(v) -> float | None:
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
 
 
 async def _state(mac: str) -> dict[str, Any]:
@@ -101,7 +93,7 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int,
     detectors: list[dict[str, Any]] = []
     for d in devices:
         last = d.get("lastData") or {}
-        count = _f(last.get("lightningcount"))
+        count = finite(last.get("lightningcount"))
         if count is None:
             continue                      # no detector — no opinion
         mac = d["mac"]
@@ -110,10 +102,10 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int,
         # station used to rewrite server_kv EVERY tick forever (R7 R9 — the
         # WAL-churn class R6 fixed in the storm checker).
         s = _Station(mac=mac, name=d.get("name") or mac,
-                     dist=_f(last.get("lightning_distance_mi")),
+                     dist=finite(last.get("lightning_distance_mi")),
                      st=st, before=dict(st),
                      was_active=bool(st.get("active")))
-        s.baseline = _f(st.get("baseline"))
+        s.baseline = finite(st.get("baseline"))
         if s.baseline is None or count < s.baseline:
             # First sight, or a counter reset: baseline silently. A reset
             # that lands already >0 still isn't provably NEW lightning —
@@ -166,7 +158,7 @@ async def _check_place(cfg, unit: list[_Station], now_ms: int,
     active = [s for s in unit if s.was_active]
     # What the place has already told the owner: the nearest distance an
     # active station announced, and when the last alert went out.
-    announced_all = [a for a in (_f(s.st.get("announced_mi")) for s in active)
+    announced_all = [a for a in (finite(s.st.get("announced_mi")) for s in active)
                      if a is not None]
     announced = min(announced_all) if announced_all else None
     last_alert = max((int(s.st.get("last_alert_ms") or 0) for s in active),

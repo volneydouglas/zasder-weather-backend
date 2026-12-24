@@ -114,7 +114,7 @@ def test_the_settings_probe_has_a_budget(client, monkeypatch):
     the values are saved and the response says the check is pending."""
     from app import integrations
 
-    async def hang(provider):
+    async def hang(provider, found=None):
         await asyncio.Event().wait()
     monkeypatch.setattr(integrations, "_probe", hang)
     monkeypatch.setattr(integrations, "PROBE_BUDGET_S", 0.05)

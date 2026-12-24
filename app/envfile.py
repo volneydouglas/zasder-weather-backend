@@ -55,3 +55,11 @@ def env_value(name: str, default: str | None = "") -> str | None:
     if v is not None:
         return v
     return _dotenv().get(name, default)
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _CACHE
+    _CACHE = None

@@ -16,7 +16,7 @@ import logging
 from typing import Any
 
 from . import db
-from .config import settings
+from . import config
 
 log = logging.getLogger("zasder.mqtt")
 
@@ -146,8 +146,8 @@ class MqttPublisher:
             log.error("MQTT client could not be created (%s); "
                       "MQTT publishing disabled", e)
             return
-        if settings.mqtt_username:
-            client.username_pw_set(settings.mqtt_username, settings.mqtt_password)
+        if config.settings.mqtt_username:
+            client.username_pw_set(config.settings.mqtt_username, config.settings.mqtt_password)
         # connect() is a BLOCKING paho call (DNS + TCP + CONNACK). Called
         # directly on the event loop it stalls all HTTP serving, ingest and
         # pollers for the resolver/TCP timeout when the broker is unreachable —
@@ -158,12 +158,12 @@ class MqttPublisher:
         while not self._stop.is_set():
             try:
                 await asyncio.to_thread(
-                    client.connect, settings.mqtt_host, settings.mqtt_port, 60)
+                    client.connect, config.settings.mqtt_host, config.settings.mqtt_port, 60)
                 client.loop_start()
                 break
             except Exception as e:
                 log.warning("MQTT connect to %s:%s failed (%s); retrying in %ds",
-                            settings.mqtt_host, settings.mqtt_port, e, delay)
+                            config.settings.mqtt_host, config.settings.mqtt_port, e, delay)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=delay)
                     return                      # stopped while waiting
@@ -173,7 +173,7 @@ class MqttPublisher:
             return
         self._client = client
         log.info("MQTT publisher connected to %s:%s (prefix=%s)",
-                 settings.mqtt_host, settings.mqtt_port, settings.mqtt_topic_prefix)
+                 config.settings.mqtt_host, config.settings.mqtt_port, config.settings.mqtt_topic_prefix)
         while not self._stop.is_set():
             try:
                 await self._publish(client)
@@ -190,8 +190,8 @@ class MqttPublisher:
             pass
 
     async def _publish(self, client: Any) -> None:
-        prefix = settings.mqtt_topic_prefix
-        disc = settings.mqtt_discovery_prefix
+        prefix = config.settings.mqtt_topic_prefix
+        disc = config.settings.mqtt_discovery_prefix
         devices = await db.list_devices()
         # Retract retained messages for nodes announced THIS run that no
         # longer exist (device deleted) — see retraction_topics. Restart

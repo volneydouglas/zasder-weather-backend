@@ -19,10 +19,10 @@ import math
 import time
 from datetime import date, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
-from .config import settings
+from . import config
 from .day_rain import day_rain_in
+from .coerce import finite
 
 log = logging.getLogger("zasder.highlights")
 
@@ -51,14 +51,6 @@ def window_keys(today: date, days: int = WINDOW_DAYS) -> list[str]:
 def window_label(today: date) -> str:
     part = "early" if today.day <= 10 else "mid" if today.day <= 20 else "late"
     return f"{part}-{_MONTHS[today.month - 1]}"
-
-
-def _finite(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 def _percentile_below(value: float, others: list[float]) -> float:
@@ -143,17 +135,17 @@ def compute(*, today: dict[str, Any], window: list[dict[str, Any]],
     if local_hour < HUMIDITY_AFTER_HOUR:
         today["humidity_avg"] = None
     if years >= MIN_YEARS:
-        highs = [v for v in (_finite(r.get("tempf_max")) for r in window) if v is not None]
-        lows = [v for v in (_finite(r.get("tempf_min")) for r in window) if v is not None]
-        gusts = [v for v in (_finite(r.get("windgustmph_max")) for r in window) if v is not None]
+        highs = [v for v in (finite(r.get("tempf_max")) for r in window) if v is not None]
+        lows = [v for v in (finite(r.get("tempf_min")) for r in window) if v is not None]
+        gusts = [v for v in (finite(r.get("windgustmph_max")) for r in window) if v is not None]
         hums = []
         for r in window:
-            s, n = _finite(r.get("humidity_sum")), _finite(r.get("humidity_n"))
+            s, n = finite(r.get("humidity_sum")), finite(r.get("humidity_n"))
             if s is not None and n:
                 hums.append(s / n)
         rains = [v for v in (day_rain_in(r) for r in window) if v is not None]
 
-        tmax = _finite(today.get("tempf_max"))
+        tmax = finite(today.get("tempf_max"))
         if tmax is not None and len(highs) >= 10:
             p = _percentile_below(tmax, highs)
             if tmax >= max(highs):
@@ -173,7 +165,7 @@ def compute(*, today: dict[str, Any], window: list[dict[str, Any]],
                                  {"period": label, "percent": (1 - p) * 100},
                                  0.3 + (0.15 - p) * 4, "cool", tmax))
 
-        tmin = _finite(today.get("tempf_min"))
+        tmin = finite(today.get("tempf_min"))
         if tmin is not None and len(lows) >= 10:
             p = _percentile_below(tmin, lows)
             if tmin >= max(lows):
@@ -193,7 +185,7 @@ def compute(*, today: dict[str, Any], window: list[dict[str, Any]],
                                  {"period": label, "percent": (1 - p) * 100},
                                  0.25 + (0.15 - p) * 4, "cool", tmin))
 
-        gust = _finite(today.get("gust_mph"))
+        gust = finite(today.get("gust_mph"))
         if gust is not None and gust >= 15 and len(gusts) >= 10:
             if gust >= max(gusts):
                 out.append(_line("gust-record", "gust-record",
@@ -206,7 +198,7 @@ def compute(*, today: dict[str, Any], window: list[dict[str, Any]],
                                      {"period": label, "percent": p * 100, "mph": gust},
                                      0.3 + (p - 0.9) * 5, "alert", gust))
 
-        rain = _finite(today.get("rain_in"))
+        rain = finite(today.get("rain_in"))
         if rain is not None and rain >= 0.05 and len(rains) >= 10:
             if rain >= max(rains):
                 out.append(_line("rain-record", "rain-record",
@@ -219,7 +211,7 @@ def compute(*, today: dict[str, Any], window: list[dict[str, Any]],
                                      {"period": label, "percent": p * 100, "inches": rain},
                                      0.3 + (p - 0.85) * 4, "info", rain))
 
-        hum = _finite(today.get("humidity_avg"))
+        hum = finite(today.get("humidity_avg"))
         if hum is not None and len(hums) >= 10:
             mean = sum(hums) / len(hums)
             var = sum((h - mean) ** 2 for h in hums) / len(hums)
@@ -245,7 +237,7 @@ def compute(*, today: dict[str, Any], window: list[dict[str, Any]],
     # day on record minus today is not a drought if the gauge, or the
     # server, was off for the weeks in between. Without that coverage the
     # card says when it last RECORDED rain, which is the fact it has.
-    rain_today = _finite(today.get("rain_in"))
+    rain_today = finite(today.get("rain_in"))
     if last_rain_day and rain_today is not None:
         try:
             last = date.fromisoformat(last_rain_day)
@@ -293,10 +285,7 @@ async def assemble(mac: str, now_ms: int | None = None) -> dict[str, Any]:
     """Gather today so far (from observations) and the window (from the
     rollups), then rank."""
     from . import db
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = config.settings.tz
     now_ms = now_ms or int(time.time() * 1000)
     local = datetime.fromtimestamp(now_ms / 1000, tz)
     today_day = local.date()
@@ -314,7 +303,7 @@ async def assemble(mac: str, now_ms: int | None = None) -> dict[str, Any]:
     r = await agg("dailyrainin")
     h = await agg("humidity")
     today = {"tempf_max": t.get("max"), "tempf_min": t.get("min"),
-             "gust_mph": g.get("max"), "rain_in": _finite(r.get("max")),
+             "gust_mph": g.get("max"), "rain_in": finite(r.get("max")),
              "humidity_avg": h.get("avg") if (h.get("count") or 0) >= 12 else None}
 
     keys = window_keys(today_day)

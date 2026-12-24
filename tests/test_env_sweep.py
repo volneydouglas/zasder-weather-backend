@@ -24,11 +24,12 @@ CREDENTIAL = re.compile(r"(TOKENS?|KEY|KEYS|SECRET|PASSWORD|_P8)$")
 # Each entry needs a reason a reviewer can check. Empty today.
 ALLOWED: dict[str, str] = {}
 
-# Modules bin/strip-*-for-public.py remove from the public mirror. Their
-# credential names are forbidden words in the mirror (the strip guard
-# greps for them), so neither this file nor conftest may spell them; the
-# hosted relay's own test module sets what it needs explicitly.
-STRIPPED_MODULES = {"relay.py", "meter.py"}
+# app/private/ is not mirrored
+# and its credential names are forbidden words in the mirror (the
+# generator's residue sweep greps for them), so neither this file nor
+# conftest may spell them; the relay's own test module sets what it needs
+# explicitly. APP.glob("*.py") below is flat on purpose: it never descends
+# into private/.
 
 
 def _settings_env_names() -> set[str]:
@@ -44,8 +45,6 @@ def _direct_env_names() -> set[str]:
     pat = re.compile(r"""os\.(?:environ\.get|getenv)\(\s*["']([A-Z][A-Z0-9_]*)["']"""
                      r"""|os\.environ\[\s*["']([A-Z][A-Z0-9_]*)["']\s*\]""")
     for f in APP.glob("*.py"):
-        if f.name in STRIPPED_MODULES:
-            continue
         for m in pat.finditer(f.read_text(encoding="utf-8")):
             names.add(m.group(1) or m.group(2))
     return names

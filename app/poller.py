@@ -7,7 +7,7 @@ from typing import Any
 from . import calibration, db
 from .ambient_client import AmbientWeatherClient
 from . import source_status
-from .config import settings
+from . import config
 
 log = logging.getLogger("poller")
 
@@ -56,7 +56,7 @@ class Poller:
         await self.bootstrap()
         if self._stop.is_set():
             return
-        interval = max(15, settings.poll_interval_seconds)
+        interval = max(15, config.settings.poll_interval_seconds)
         log.info("poller running every %ds", interval)
         while not self._stop.is_set():
             try:

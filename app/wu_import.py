@@ -41,7 +41,7 @@ from typing import Any
 import httpx
 
 from . import db
-from .config import settings
+from . import config
 from .ingest import _apply_plausibility_bands
 
 log = logging.getLogger("zasder.wu_import")
@@ -61,8 +61,8 @@ _RETRY_TRANSPORT_SLEEP_S = 5
 # WU's rules, not ours.
 WU_DAILY_CALL_BUDGET = 1400
 
-# Module-global import state (single event loop; reset in tests' conftest is
-# unnecessary — every test drives its own run to completion or cancels it).
+# Module-global import state (single event loop). _reset_for_tests() below
+# is the isolation: a run a test's shutdown reaped never cleared the flag.
 _state: dict[str, Any] = {"running": False}
 _task: asyncio.Task[None] | None = None
 
@@ -142,7 +142,7 @@ def transform_observation(o: dict[str, Any], station_id: str) -> dict[str, Any] 
     # at all, so whatever WU's archive held became fact — including 0xFF (255)
     # anemometer-dropout sentinels that then owned the all-time wind records.
     # Field-level, so one bad reading never costs the row its good fields.
-    if settings.ingest_plausibility_bands:
+    if config.settings.ingest_plausibility_bands:
         dropped = _apply_plausibility_bands(row)
         if dropped:
             log.warning("wu-import: implausible values dropped for %s at %s: %s",
@@ -349,3 +349,16 @@ def cancel() -> bool:
         return False
     _state["cancelled"] = True
     return True
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _task
+    _task = None
+    # The run flag is a non-empty literal mutated in place; left True by a
+    # reaped run it would refuse the next test's start_import (CodeRabbit,
+    # PR #149).
+    _state.clear()
+    _state["running"] = False

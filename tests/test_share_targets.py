@@ -460,3 +460,60 @@ def test_save_and_verify_sends_once_and_shows_the_values(client, monkeypatch):
     assert sent == [80.0] and r.json()["station"] == "AA:BB:CC:DD:EE:FF"
     assert client.get("/api/sharing", headers=AUTH).json()["windy"]["last_ok_ms"] is not None
     assert client.post("/api/sharing/nope/test", headers=AUTH).status_code == 404
+
+
+def test_a_station_with_a_custom_id_is_found_by_its_own_key(client):
+    """A device key that is not a MAC (a custom source's "Yard-1") is
+    stored as sent. Two lookups uppercased the stored key and compared it
+    with the caller's, so "Yard-1" never matched itself: a 404 from the
+    lightning strikes route and a 400 from the sharing PUT, and "YARD-1"
+    matched the row while the queries and the saved setting used a key no
+    row has (CodeRabbit, PR #152). Both sides go through format_mac and
+    the matched row's own key is what is used."""
+    ingest = {"Authorization": "Bearer test-ingest-token"}
+    for dev_id in ("Yard-1", "aabbccddee01"):
+        r = client.post("/ingest/custom", headers=ingest, json={
+            "device": {"id": dev_id, "name": dev_id},
+            "timestamp_utc": "2026-10-06T12:00:00Z", "outdoor": {"tempf": 60}})
+        assert r.status_code == 200, r.text
+    keys = {d["mac"] for d in client.get("/api/devices", headers=AUTH).json()}
+    assert {"Yard-1", "AA:BB:CC:DD:EE:01"} <= keys
+
+    assert client.get("/api/devices/Yard-1/lightning/strikes", headers=AUTH).status_code == 200
+    assert client.get("/api/devices/YARD-1/lightning/strikes", headers=AUTH).status_code == 404
+    # A MAC is still found compact, colonised and in either case.
+    for spelled in ("aabbccddee01", "AA:BB:CC:DD:EE:01", "aa:bb:cc:dd:ee:01"):
+        assert client.get(f"/api/devices/{spelled}/lightning/strikes",
+                          headers=AUTH).status_code == 200, spelled
+
+    r = client.put("/api/sharing/windy", headers=AUTH, json={"mac": "Yard-1"})
+    assert r.status_code == 200, r.text
+    from app import share_targets as st
+    import asyncio
+    assert asyncio.run(st.get_config("windy"))["mac"] == "Yard-1"
+    r = client.put("/api/sharing/windy", headers=AUTH, json={"mac": "aabbccddee01"})
+    assert r.status_code == 200 and asyncio.run(st.get_config("windy"))["mac"] == "AA:BB:CC:DD:EE:01"
+    assert client.put("/api/sharing/windy", headers=AUTH,
+                      json={"mac": "YARD-1"}).status_code == 400
+
+
+def test_the_worker_publishes_the_station_whose_key_was_saved():
+    """Device keys that are not MACs are case-sensitive. The worker matched
+    the saved key case-blind and took the first hit, so with "YARD-1"
+    listed before "Yard-1" a network set to Yard-1 sent YARD-1's readings
+    (CodeRabbit, PR #152)."""
+    from app import share_targets as st_mod
+    upper = {"mac": "YARD-1", "lastData": {"tempf": 1}}
+    mixed = {"mac": "Yard-1", "lastData": {"tempf": 2}}
+    real = {"mac": "AA:BB:CC:DD:EE:01", "lastData": {"tempf": 3}}
+    devices = [upper, mixed, real]
+    assert st_mod.station_for({"mac": "Yard-1"}, devices) is mixed
+    assert st_mod.station_for({"mac": "YARD-1"}, devices) is upper
+    # A MAC saved in any spelling still finds its row.
+    for spelled in ("AA:BB:CC:DD:EE:01", "aabbccddee01", "aa:bb:cc:dd:ee:01"):
+        assert st_mod.station_for({"mac": spelled}, devices) is real, spelled
+    # A setting saved before 2.9 in another case: found while it names one
+    # station, refused when it could mean two.
+    assert st_mod.station_for({"mac": "YARD-1"}, [mixed, real]) is mixed
+    assert st_mod.station_for({"mac": "yard-1"}, devices) is None
+    assert st_mod.station_for({"mac": "Shed"}, devices) is None

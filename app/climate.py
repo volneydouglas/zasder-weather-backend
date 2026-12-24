@@ -18,12 +18,12 @@ Conventions, chosen for comparability with everyone else's numbers:
 """
 from __future__ import annotations
 
-import math
 from datetime import date, timedelta
 from typing import Any
 
-from .config import settings
+from . import config
 from .day_rain import day_rain_in, sum_or_none
+from .coerce import finite
 
 HDD_CDD_BASE_F = 65.0
 GDD_BASE_F, GDD_CAP_F = 50.0, 86.0
@@ -31,14 +31,6 @@ GDD_BASE_F, GDD_CAP_F = 50.0, 86.0
 
 def _round2(v: float | None) -> float | None:
     return None if v is None else round(v, 2)
-
-
-def _f(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 def degree_days(tmin: float | None, tmax: float | None) -> tuple[float, float, float] | None:
@@ -56,12 +48,8 @@ def degree_days(tmin: float | None, tmax: float | None) -> tuple[float, float, f
 def local_today() -> date:
     """Today in the configured station timezone — the clock every
     daily_rollups.day was assigned by. Never the host's."""
-    from datetime import datetime, timezone
-    from zoneinfo import ZoneInfo
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
+    from datetime import datetime
+    tz = config.settings.tz
     return datetime.now(tz).date()
 
 
@@ -82,7 +70,7 @@ async def _rollup_rows(mac: str, first_day: str, last_day: str) -> list:
 
 def _day_stats(r) -> dict[str, Any]:
     """One rollup row → the per-day numbers every consumer here shares."""
-    tmin, tmax = _f(r["tempf_min"]), _f(r["tempf_max"])
+    tmin, tmax = finite(r["tempf_min"]), finite(r["tempf_max"])
     dd = degree_days(tmin, tmax)
     return {
         "day": r["day"], "tmin": tmin, "tmax": tmax,
@@ -91,7 +79,7 @@ def _day_stats(r) -> dict[str, Any]:
         # a yearly-counter station used to print 0.00 in on every
         # line and every total (2.1 pre-release review BE-1).
         "rain": day_rain_in(r),
-        "gust": _f(r["windgustmph_max"]),
+        "gust": finite(r["windgustmph_max"]),
         "hdd": dd[0] if dd else None,
         "cdd": dd[1] if dd else None,
         "gdd": dd[2] if dd else None,
@@ -152,7 +140,7 @@ async def year_summary(mac: str, year: int) -> dict[str, Any]:
     # that assigns daily_rollups.day — or a host on UTC flips the water
     # year at the wrong local moment near the boundary.
     today = local_today()
-    start = water_year_start(today, settings.water_year_start_month)
+    start = water_year_start(today, config.settings.water_year_start_month)
     wy_rows = await _rollup_rows(mac, start.isoformat(), today.isoformat())
     out["water_year"] = {
         "start": start.isoformat(),
@@ -327,15 +315,11 @@ def _hour_bucket_stats(rows: list[dict[str, Any]], tz) -> list[dict[str, Any]]:
 async def day_hours(mac: str, day: "date") -> list[dict[str, Any]]:
     """The 24 hour rows for one local day, from /history's own query."""
     from datetime import datetime, time as _time
-    from zoneinfo import ZoneInfo
     from . import config, db
     # Resolved through the module at call time, not the import-time
     # binding: a test that reloads app.config (source_status's fixture)
     # leaves the bound name on a stale Settings object.
-    try:
-        tz = ZoneInfo(config.settings.timezone)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = config.settings.tz
     start = datetime.combine(day, _time.min, tz)
     end = datetime.combine(day + timedelta(days=1), _time.min, tz)
     # db.history's BETWEEN is inclusive: the next midnight's reading

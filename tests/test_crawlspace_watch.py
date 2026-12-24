@@ -281,6 +281,29 @@ def test_a_sensor_level_re_arms_two_degrees_above_it(monkeypatch, temp_env):
     assert tick(35.0) == ["watch"]   # a new spell
 
 
+def test_a_newly_chosen_sensor_starts_armed(monkeypatch, temp_env):
+    """What fired belongs to the sensor that said it: the next one, already
+    below the level when it is picked, has said nothing yet."""
+    from app import db
+    sunset = dt.datetime(2026, 11, 6, 22, tzinfo=UTC)
+    noon = dt.datetime(2026, 11, 6, 12, tzinfo=UTC)
+    first, second = "5D:5D:09:AA:BB:CC", "5D:5D:09:AA:BB:DD"
+
+    def tick(mac, t):
+        return [x[2] for x in _run_check(monkeypatch, temp_env, now=noon, sunset=sunset, temps=COLD,
+                                         config={"enabled": True, "sensor_mac": mac},
+                                         devices=_sensor(mac, t, noon))]
+    assert tick(first, 31.0) == ["warning"]
+    assert tick(first, 31.0) == []
+    assert tick(second, 31.0) == ["warning"]
+    assert tick(second, 31.0) == []
+    # State saved before 2.9 names no sensor: an update repeats no alert.
+    st = json.loads(asyncio.run(db.get_kv(cw.KV_STATE)))
+    del st["sensorMac"]
+    asyncio.run(db.set_kv(cw.KV_STATE, json.dumps(st)))
+    assert tick(second, 31.0) == []
+
+
 def test_a_stale_sensor_reading_is_not_acted_on(monkeypatch, temp_env):
     sunset = dt.datetime(2026, 11, 6, 22, tzinfo=UTC)
     noon = dt.datetime(2026, 11, 6, 12, tzinfo=UTC)

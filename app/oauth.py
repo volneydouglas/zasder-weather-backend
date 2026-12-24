@@ -1197,3 +1197,6 @@ async def revoke_endpoint(
                                    (row["family"],))
                 await conn.commit()
     return Response(status_code=200, headers=_NO_STORE)
+
+
+_reset_for_tests = reset_state

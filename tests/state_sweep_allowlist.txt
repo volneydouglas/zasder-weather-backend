@@ -1,0 +1,13 @@
+# Module-level names tests/test_state_sweep.py may leave out of a module's
+# _reset_for_tests(). One `module:name  # reason` per line. Every entry is a
+# decision: the name looks like state to the sweep but is a table filled once
+# at import, a registry that must survive, or a per-process probe. An entry
+# the sweep no longer recognises as state fails the test; delete it then.
+db:QUERYABLE_FIELDS   # derived from _FIELD_MAP at import, never written after
+db:_COLUMNS           # same table, as a list
+db:_OBS_EXPORT_COLS   # the export column list, built lazily once and then constant
+db:_HAS_MATH_FUNCS    # SQLite capability probe from init_db; per process, not per test
+main:_CSP_SCRIPT_HASHES   # computed once from the inline scripts; identical every test
+routers.public:_DISPLAY_HTML    # the static display shell, read from disk once
+map_beacon:_PLACES    # the places table, loaded once from the bundled file
+stories:_REGISTRY     # filled by @producer at import; clearing it would delete every story

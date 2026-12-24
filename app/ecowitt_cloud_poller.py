@@ -33,11 +33,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from . import calibration, db, ecowitt, ingest, source_status
+from .macs import format_mac, is_mac
 from .ecowitt_cloud_client import EcowittCloudClient, native, to_float
 
 
@@ -371,15 +371,12 @@ def history_payloads(mac: str, data: dict[str, Any],
     return out
 
 
-_MAC_RE = re.compile(r"[0-9A-F]{2}(:[0-9A-F]{2}){5}")
-
-
 def _normalize_mac(raw: Any) -> str | None:
     """AA:BB:CC:DD:EE:FF from any case, with or without colons; None for
-    anything that is not a 6-byte MAC (ingest._format_mac passes junk
+    anything that is not a 6-byte MAC (macs.format_mac passes junk
     through unchanged, and junk must not become a device key)."""
-    mac = ingest._format_mac(str(raw or "").strip())  # type: ignore[attr-defined]
-    return mac if mac and _MAC_RE.fullmatch(mac) else None
+    mac = format_mac(str(raw or "").strip())
+    return mac if is_mac(mac) else None
 
 
 def parse_macs(csv: str | None) -> list[str]:

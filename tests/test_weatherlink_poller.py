@@ -88,7 +88,7 @@ def test_missing_or_zero_ts_returns_none(wl):
 def test_yearly_rain_baseline_added_daily_hourly_pass_through(wl, monkeypatch):
     """(d) The operator baseline shifts ONLY the cumulative yearly counter;
     daily/hourly are true period values and must pass through untouched."""
-    monkeypatch.setattr(wl.settings, "weatherlink_yearly_rain_baseline_in", 5.25)
+    monkeypatch.setattr(wl.config.settings, "weatherlink_yearly_rain_baseline_in", 5.25)
     rain = wl.build_payload({}, _current(iss=_iss_data()))["rain"]
     assert rain["yearly_in"] == pytest.approx(15.25)
     assert rain["daily_in"] == 0.5
@@ -215,17 +215,22 @@ def test_an_auxiliary_transmitter_first_in_the_answer_does_not_take_the_iss_slot
     cur = {"sensors": [{"sensor_type": 37, "data_structure_type": 10, "data": [_vue_wll_cloud(tx_id=2)]},
                        {"sensor_type": 37, "data_structure_type": 10, "data": [_vue_wll_cloud(tx_id=1)]}]}
     assert wl.build_payload({}, cur)["device"]["id"] == wl._synth_mac(1)
-    # A richer record WITHOUT a temperature (wind + rain + humidity, tx 2)
-    # must not win the slot and take the poll's reading down with it
-    # (CodeRabbit, PR #153): the record with a temperature is the ISS.
-    windy = {"ts": int(time.time()), "tx_id": 2, "hum": 70.0, "wind_speed_last": 9.0,
-             "wind_speed_avg_last_2_min": 8.0, "rainfall_daily": 4, "rain_size": 1, "solar_rad": 100}
-    plain = {"ts": int(time.time()), "tx_id": 1, "temp": 61.0, "hum": 50.0}
-    cur = {"sensors": [{"sensor_type": 37, "data_structure_type": 10, "data": [windy]},
-                       {"sensor_type": 37, "data_structure_type": 10, "data": [plain]}]}
-    payload = wl.build_payload({}, cur)
-    assert payload is not None and payload["outdoor"]["tempf"] == 61.0
-    assert payload["device"]["id"] == wl._synth_mac(1)
+    # An ISS whose thermometer has failed (humidity, wind, rain and solar,
+    # tx 1) beside an auxiliary temperature transmitter (tx 2): the ISS
+    # keeps the slot, its wind and rain, and the DEVICE keeps its id. The
+    # 2.8.2 rule (temperature first) handed the slot to the aux, which
+    # renamed the device and dropped everything but two fields
+    # (CodeRabbit, PR #154).
+    faulty = {"ts": int(time.time()), "tx_id": 1, "hum": 70.0, "wind_speed_last": 9.0,
+              "wind_speed_avg_last_2_min": 8.0, "rainfall_daily": 4, "rain_size": 1, "solar_rad": 100}
+    aux_th = {"ts": int(time.time()), "tx_id": 2, "temp": 61.0, "hum": 50.0}
+    for order in ((faulty, aux_th), (aux_th, faulty)):
+        cur = {"sensors": [{"sensor_type": 37, "data_structure_type": 10, "data": [r]} for r in order]}
+        payload = wl.build_payload({}, cur)
+        assert payload is not None and payload["device"]["id"] == wl._synth_mac(1)
+        assert payload["wind"]["speed_mph"] == 8.0 and payload["rain"]["daily_in"] == pytest.approx(0.04)
+        assert "tempf" not in payload["outdoor"], "the aux's temperature is not the ISS's"
+    windy = dict(faulty, tx_id=2)
     # Two records and NEITHER has a temperature (a thermometer fault): the
     # richer one still goes through with its wind and rain, rather than the
     # poll storing nothing (CodeRabbit, PR #153).
@@ -353,3 +358,15 @@ async def test_run_no_iss_data_is_success_with_zero_rows(wl, monkeypatch):
     assert row["consecutive_failures"] == 0
     assert row["last_rows"] == 0
     assert row["last_success_ms"] is not None
+
+
+def test_a_record_known_only_by_its_shape_may_spell_daily_rain_in_inches(wl):
+    """CodeRabbit, PR #154: `_rain_in` reads `rainfall_daily_in`, and the
+    score counts it, but the shape test for a record with no known type did
+    not, so such a record was not an ISS at all. Zero rain counts: the key
+    being there is the shape."""
+    rec = {"ts": int(time.time()), "tx_id": 1, "temp": 55.0, "rainfall_daily_in": 0.0}
+    assert wl.classify_sensor({"sensor_type": 999, "data": [rec]}) == "iss"
+    payload = wl.build_payload({}, {"sensors": [{"sensor_type": 999, "data": [dict(rec, rainfall_daily_in=0.5)]}]})
+    assert payload is not None and payload["rain"]["daily_in"] == 0.5
+    assert wl.classify_sensor({"sensor_type": 999, "data": [{"temp": 55.0}]}) is None

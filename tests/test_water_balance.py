@@ -84,6 +84,36 @@ def _yesterday() -> date:
     return daily_et.local_today() - timedelta(days=1)
 
 
+# The hour daily_et believes it is, for every test in this file. Yesterday
+# is not storable until SETTLE_MINUTES of today have passed, so a run that
+# started 00:00-00:15 UTC failed five tests that store "yesterday" (two CI
+# runs, 2026-11-22). Noon keeps the real date and is far from both edges.
+PINNED_HOUR = 12.0
+
+
+class _PinnedClock:
+    """`time` as daily_et sees it: the wall clock reads PINNED_HOUR of the
+    real local day and still advances; everything else is the real module."""
+
+    def __init__(self, real):
+        self._real = real
+        day = daily_et.local_today(int(real.time() * 1000))
+        lo, _ = daily_et.day_bounds_ms(day)
+        self._base = lo / 1000 + PINNED_HOUR * 3600
+        self._t0 = real.monotonic()
+
+    def time(self) -> float:
+        return self._base + (self._real.monotonic() - self._t0)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+@pytest.fixture(autouse=True)
+def _pinned_clock(monkeypatch):
+    monkeypatch.setattr(daily_et, "time", _PinnedClock(daily_et.time))
+
+
 # ── the shared integration ───────────────────────────────────────────────
 
 def test_the_integration_counts_only_steps_of_an_hour_or_less():
@@ -1065,9 +1095,17 @@ def test_every_daily_et_delete_opens_an_invalidation():
             body = src[start:m.start()]
             name = body.split("(")[0].split()[-1]
             if name == "_drop_daily_et_days":
-                # Called only from insert_observations, which opens it.
-                caller = src[src.find("\nasync def insert_observations"):]
+                # Called only from _store_observations (the one body of
+                # insert_observations and 2.9's replace_observations),
+                # which opens it.
+                assert src.count("_drop_daily_et_days(") == 2, (
+                    "a second caller of _drop_daily_et_days needs its own "
+                    "invalidation, and this guard needs to know it")
+                at = src.find("\nasync def _store_observations")
+                assert at >= 0
+                caller = src[at:]
                 caller = caller[:caller.find("\nasync def ", 1)]
+                assert "await _drop_daily_et_days(" in caller
                 assert "et_guard.open()" in caller, name
                 continue
             assert "invalidating(" in body or "Invalidation(" in body, (

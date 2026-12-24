@@ -1,3 +1,4 @@
+import re
 import json as _json
 import logging as _logging
 import secrets as _secrets
@@ -258,6 +259,29 @@ class Settings(BaseSettings):
     # wind) stay under these bounds. Set ingest_gust_max_factor to 0 to disable.
     ingest_gust_max_factor: float = 4.0
     ingest_gust_min_mph: float = 30.0
+
+    # UV-without-sun guard (2.9, matt151617's mirror PR #11). UV comes from
+    # the sun, so a high UV index beside almost no solar radiation is a
+    # corrupted radio message or a failing sensor, not weather. Two cases,
+    # both for stations that report UV AND solar radiation in one reading:
+    #   - UV at or above ingest_uv_high with solar under
+    #     ingest_uv_high_max_solar W/m² (Matt's rule; it fired on none of
+    #     ~160,000 paired readings from four sensor makes, Nov + June);
+    #   - UV at or above ingest_uv_dark with solar under
+    #     ingest_uv_dark_max_solar W/m² (a false UV 3 at midnight).
+    # Only uv is nulled; the rest of the reading is kept, and the drop is
+    # counted for Sensor checks. The guard stands down for a station whose
+    # solar sensor has shown no daylight (ingest_uv_daylight_wm2) in the
+    # last ingest_uv_daylight_hours: a dead solar sensor reads 0 all day
+    # and would otherwise wipe out good UV. Set ingest_uv_solar_guard false
+    # to store UV exactly as posted.
+    ingest_uv_solar_guard: bool = True
+    ingest_uv_high: float = 5.0
+    ingest_uv_high_max_solar: float = 100.0
+    ingest_uv_dark: float = 2.0
+    ingest_uv_dark_max_solar: float = 10.0
+    ingest_uv_daylight_wm2: float = 50.0
+    ingest_uv_daylight_hours: float = 48.0
 
     # History-write throttle (seconds). Steady high-cadence sources — e.g. a
     # 10s SDR relay — flood the observations table with near-duplicate rows
@@ -652,6 +676,16 @@ class Settings(BaseSettings):
         return self
 
     @property
+    def tz(self) -> _ZoneInfo:
+        """The station's zone as a tzinfo (2.9). _validate_timezone proved
+        the name at boot, so the `try: settings.tz except:
+        UTC` that wrapped it in twenty modules guarded a case that cannot
+        happen; every site reads this instead. A plain property, not a
+        cached one: tests monkeypatch `timezone`, and ZoneInfo keeps its
+        own per-name cache, so this is one dictionary lookup."""
+        return _ZoneInfo(self.timezone)
+
+    @property
     def weatherlink_configured(self) -> bool:
         return bool(self.weatherlink_api_key
                     and self.weatherlink_api_secret
@@ -727,5 +761,15 @@ class Settings(BaseSettings):
                     and s not in self._PLACEHOLDER_TOKENS)
         return _real(self.aw_application_key) and _real(self.aw_api_key)
 
+
+# Credential-bearing fields, by NAME (2.9): what a diagnostics bundle, a
+# config export or a log line may say exists but must never quote. Derived
+# from the field names with the rule tests/test_env_sweep.py applies to
+# the environment, so a new *_token / *_key / *_secret / *_password field
+# joins without an edit here. (The FCM service account is read from the
+# environment by app.fcm at call time and is not a Settings field.)
+_SECRET_NAME = re.compile(r"(tokens?|key|keys|secret|password|_p8)$")
+SECRET_SETTINGS: frozenset[str] = frozenset(
+    n for n in Settings.model_fields if _SECRET_NAME.search(n))
 
 settings = Settings()

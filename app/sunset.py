@@ -38,11 +38,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
+from .coerce import finite_number
 
 log = logging.getLogger("zasder.sunset")
 
@@ -69,13 +69,6 @@ def _curve(pts: tuple[tuple[float, float], ...], x: float) -> float:
         if x <= x1:
             return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
     return pts[-1][1]
-
-
-def _finite(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    f = float(v)
-    return f if math.isfinite(f) else None
 
 
 @dataclass(frozen=True)
@@ -207,7 +200,7 @@ def inputs_at(hourly: dict[str, Any], aq_hourly: dict[str, Any] | None,
         if not isinstance(series, list):
             return None
         n = idx.get(when.strftime("%Y-%m-%dT%H:%M"))
-        return _finite(series[n]) if n is not None and n < len(series) else None
+        return finite_number(series[n]) if n is not None and n < len(series) else None
 
     def interp(key: str, src: dict[str, Any] | None = None) -> float | None:
         s = (src if src is not None else hourly).get(key)
@@ -230,7 +223,7 @@ def inputs_at(hourly: dict[str, Any], aq_hourly: dict[str, Any] | None,
         series = aq_hourly.get("aerosol_optical_depth")
         n = a_idx.get(base.strftime("%Y-%m-%dT%H:%M"))
         if isinstance(series, list) and n is not None and n < len(series):
-            aod = _finite(series[n])
+            aod = finite_number(series[n])
     return SunsetInputs(
         low_pct=interp("cloud_cover_low"), mid_pct=interp("cloud_cover_mid"),
         high_pct=interp("cloud_cover_high"),
@@ -366,3 +359,6 @@ async def outlook_at(lat: float, lon: float, sunset_utc: datetime, tz: tzinfo,
             "sunset_ms": int(sunset_utc.timestamp() * 1000),
             "pct": s.pct, "verdict": s.verdict, "reasons": list(s.reasons),
             "line": line(sunset_local, s)}
+
+
+_reset_for_tests = reset_cache

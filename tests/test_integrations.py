@@ -32,7 +32,7 @@ def _stub_probe(monkeypatch, result=None):
     suite must never make that call for real."""
     from app import integrations
 
-    async def fake_probe(provider):
+    async def fake_probe(provider, found=None):
         return result
     monkeypatch.setattr(integrations, "probe", fake_probe)
 
@@ -219,3 +219,144 @@ def test_store_is_all_or_nothing(temp_env):
     eff = asyncio.run(integrations.effective("tempest"))
     assert eff["token"] == "old" * 7, "partial write leaked the new token"
     assert eff["station_id"] == 1
+
+
+# ── 2.9: the check names the account's stations ───────────────────────────
+
+def _fake_station_clients(monkeypatch, *, tempest=None, weatherlink=None,
+                          fail=None):
+    """Both vendors' clients, recording what they were built with."""
+    from app import tempest_client, weatherlink_client
+    built: list[tuple] = []
+
+    class FakeTempest:
+        def __init__(self, token, *a, **k):
+            built.append(("tempest", token))
+
+        async def stations(self):
+            if fail:
+                raise tempest_client.TempestError(fail)
+            return tempest or []
+
+        async def aclose(self):
+            built.append(("closed",))
+
+    class FakeWeatherLink:
+        def __init__(self, key, secret, *a, **k):
+            built.append(("weatherlink", key, secret))
+
+        async def list_stations(self):
+            return weatherlink or []
+
+        async def aclose(self):
+            built.append(("closed",))
+
+    monkeypatch.setattr(tempest_client, "TempestClient", FakeTempest)
+    monkeypatch.setattr(weatherlink_client, "WeatherLinkClient", FakeWeatherLink)
+    return built
+
+
+def _no_pollers(monkeypatch):
+    from app import main
+
+    async def fake_apply(provider):
+        return False
+    monkeypatch.setattr(main.app.state.integration_manager, "apply", fake_apply)
+
+
+def test_keys_without_a_station_id_list_the_accounts_stations(client, monkeypatch):
+    """Thierry, 11-12: keys saved, Station ID blank, the app said saved and
+    nothing ever polled. The check now says a station is still needed and
+    the response carries the account's stations for the app to offer."""
+    _no_pollers(monkeypatch)
+    built = _fake_station_clients(monkeypatch, weatherlink=[
+        {"station_id": 246975, "station_name": " Maison "},
+        {"station_id": 251001},
+        {"station_name": "no id, skipped"}, "junk"])
+    r = client.put("/api/integrations/weatherlink", headers=H,
+                   json={"api_key": "k" * 12, "api_secret": "s" * 12})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["providers"]["weatherlink"]["configured"] is False
+    assert j["check"] == ("keys work; Station ID is still needed. This "
+                          "account has: 246975 (Maison), 251001")
+    assert j["stations"] == [{"id": "246975", "name": "Maison"},
+                             {"id": "251001", "name": ""}]
+    assert "k" * 12 not in r.text and "s" * 12 not in r.text
+    assert built == [("weatherlink", "k" * 12, "s" * 12), ("closed",)], \
+        "one upstream call, its throwaway client closed"
+
+    # Keys on an account with no station at all say so, with no empty list.
+    _fake_station_clients(monkeypatch, weatherlink=[])
+    j = client.put("/api/integrations/weatherlink", headers=H, json={}).json()
+    assert j["check"] == "keys work but no station is visible on this account"
+    assert "stations" not in j
+
+
+def test_a_station_id_that_is_not_a_number_is_refused_with_the_ids(client, monkeypatch):
+    """He typed his WeatherLink login. The refusal stores nothing (stage,
+    then commit), so it lists the account with the keys in the request."""
+    _no_pollers(monkeypatch)
+    built = _fake_station_clients(monkeypatch, tempest=[
+        {"station_id": 235108, "name": "Yard"}])
+    r = client.put("/api/integrations/tempest", headers=H,
+                   json={"token": "pat-" + "z" * 16, "station_id": "VELNA"})
+    assert r.status_code == 400
+    assert r.json()["detail"] == ("Station ID is a number, not a name or a "
+                                  "login. This account has: 235108 (Yard).")
+    assert ("tempest", "pat-" + "z" * 16) in built, "listed with the request's own token"
+    status = client.get("/api/integrations", headers=H).json()["providers"]["tempest"]
+    assert status["fields"]["token"]["set"] is False, "a refused save stored a credential"
+
+    # The vendor refusing the keys must not turn the 400 into a 500 or a
+    # hang: the sentence stands alone.
+    _fake_station_clients(monkeypatch, fail="Tempest HTTP 401 on /stations")
+    r = client.put("/api/integrations/tempest", headers=H,
+                   json={"token": "bad-" + "z" * 16, "station_id": "VELNA"})
+    assert r.status_code == 400
+    assert r.json()["detail"] == "Station ID is a number, not a name or a login."
+
+    # Another field's bad value keeps the plain refusal, and a provider
+    # with no station to pick never lists anything.
+    built.clear()
+    r = client.put("/api/integrations/tempest", headers=H,
+                   json={"station_id": 1.5, "name": "x"})
+    assert r.status_code in (200, 400)
+    r = client.put("/api/integrations/govee", headers=H, json={"station_id": "x"})
+    assert r.status_code == 400 and "unknown fields" in r.json()["detail"]
+
+
+def test_a_wrong_station_id_comes_with_the_list_and_a_right_one_without(client, monkeypatch):
+    _no_pollers(monkeypatch)
+    built = _fake_station_clients(monkeypatch, tempest=[
+        {"station_id": 235108, "name": "Yard"}, {"station_id": 237227, "name": "Elgin"}])
+    r = client.put("/api/integrations/tempest", headers=H,
+                   json={"token": "pat-" + "z" * 16, "station_id": 170964})
+    j = r.json()
+    assert r.status_code == 200 and "170964 is not on this account" in j["check"]
+    assert [s["id"] for s in j["stations"]] == ["235108", "237227"]
+    assert len([b for b in built if b[0] == "tempest"]) == 1, \
+        "the list is the check's own listing, not a second call"
+
+    built.clear()
+    j = client.put("/api/integrations/tempest", headers=H,
+                   json={"station_id": 237227}).json()
+    assert j["check"] is None and "stations" not in j
+    assert len([b for b in built if b[0] == "tempest"]) == 1, \
+        "a working save makes one upstream call, not two"
+
+
+def test_the_station_list_is_only_for_providers_that_pick_one(temp_env, monkeypatch):
+    for mod in ("app.config", "app.db", "app.integrations"):
+        if mod in importlib.sys.modules:
+            importlib.reload(importlib.sys.modules[mod])
+    from app import db, integrations
+    asyncio.run(db.init_db())
+    built = _fake_station_clients(monkeypatch)
+    assert integrations.STATION_PROVIDERS == {"weatherlink", "tempest"}
+    for p in integrations.PROVIDERS:
+        has_field = any(f == "station_id" for f, _, _ in integrations.PROVIDERS[p])
+        assert has_field == (p in integrations.STATION_PROVIDERS), p
+    assert asyncio.run(integrations.account_stations("govee")) == []
+    assert asyncio.run(integrations.account_stations("tempest")) == [], "no token, no call"
+    assert built == []

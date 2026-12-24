@@ -24,6 +24,7 @@ import logging
 from typing import Any
 
 import httpx
+from .coerce import finite_number
 
 
 log = logging.getLogger("tempest")
@@ -107,11 +108,7 @@ _MI_PER_KM = 0.621371192237334
 
 
 def _num(d: dict[str, Any], key: str) -> float | None:
-    v = d.get(key)
-    if v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    f = float(v)
-    return f if f == f and f not in (float("inf"), float("-inf")) else None
+    return finite_number(d.get(key))
 
 
 def c_to_f(c: float | None) -> float | None:

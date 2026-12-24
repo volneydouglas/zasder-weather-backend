@@ -29,6 +29,7 @@ import time
 from typing import Any
 
 from . import derived
+from .coerce import finite
 
 log = logging.getLogger("zasder.changes")
 
@@ -78,12 +79,10 @@ KINDS = (
 
 def _f(row: dict[str, Any], key: str) -> float | None:
     """A finite float, or None. `or 0.0` is the bug this exists to not
-    have (ref_absent_is_not_zero)."""
-    v = row.get(key)
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    f = float(v)
-    return f if math.isfinite(f) else None
+    have (ref_absent_is_not_zero). A rollup row may carry a number as
+    text (SQLite keeps it), which stories and reports already accept on
+    the same rows."""
+    return finite(row.get(key))
 
 
 def _ms(row: dict[str, Any]) -> int | None:

@@ -112,7 +112,8 @@ async def export_config() -> dict[str, Any]:
         "device_alert_prefs": await db.get_device_alert_prefs(),
         "alert_rules": [
             {k: r.get(k) for k in ("target_mac", "field", "comparator",
-                                   "threshold", "enabled", "severity", "note")}
+                                   "threshold", "enabled", "severity", "note",
+                                   "season_start", "season_end")}
             for r in await db.list_alert_rules()
         ],
         "device_locations": await db.device_locations(),
@@ -129,6 +130,9 @@ async def export_config() -> dict[str, Any]:
         # 2.8: the crawlspace freeze watch (thresholds, hours, sensor).
         # Optional on restore; an older file has no key.
         "crawlspace_watch": await _crawlspace_export(),
+        # 2.9: the seasonal heads-ups (wording, numbers, switches). Their
+        # history and sent marks stay behind: a restored box starts armed.
+        "seasonal_headsups": await _headsups_export(),
         # Recorded so a restore can say what it couldn't put back.
         "smtp_password_included": False,
     }
@@ -138,6 +142,11 @@ async def _crawlspace_export() -> dict[str, Any]:
     from dataclasses import asdict
     from . import crawlspace_watch as cw
     return asdict(await cw.load_config())
+
+
+async def _headsups_export() -> dict[str, Any]:
+    from . import seasonal_headsup as sh
+    return (await sh.load_config()).to_dict()
 
 
 class RestoreError(ValueError):
@@ -295,6 +304,7 @@ async def import_config(payload: Any, *, replace_rules: bool = True) -> dict[str
                                "device_names": 0,
                                "device_calibrations": 0,
                                "crawlspace_watch": 0,
+                               "seasonal_headsups": 0,
                                "smtp_password_restored": False}
 
     prefs = payload.get("alert_prefs")
@@ -347,7 +357,7 @@ async def import_config(payload: Any, *, replace_rules: bool = True) -> dict[str
         # land a rule the API refuses. An unknown field never matches a
         # reading and an unknown comparator silently became "equalTo".
         from .alerts import THRESHOLD_FIELDS, THRESHOLD_COMPARATORS
-        staged: list[tuple[Any, str, str, float, bool, str]] = []
+        staged: list[tuple[Any, ...]] = []
         rejected: list[str] = []
         for r in rules:
             if not isinstance(r, dict):
@@ -383,9 +393,18 @@ async def import_config(payload: Any, *, replace_rules: bool = True) -> dict[str
             if severity not in RULE_SEVERITIES:
                 severity = "minor"        # a hand-edited file never invents a tier
             from .alerts import clean_rule_note
+            from . import rule_season
+            # A season is two real days or the rule is rejected: a file
+            # whose dates were mangled must not bring a seasonal rule
+            # back as an all-year one.
+            raw_start, raw_end = r.get("season_start"), r.get("season_end")
+            start, end = rule_season.clean_pair(raw_start, raw_end)
+            if (raw_start is not None or raw_end is not None) and start is None:
+                rejected.append(f"{field:.40}: season is not two MM-DD days")
+                continue
             staged.append((target_mac, field, comparator, threshold,
                            bool(r.get("enabled", True)), severity,
-                           clean_rule_note(r.get("note"))))
+                           clean_rule_note(r.get("note")), start, end))
         # An explicitly empty list is a legitimate "clear my rules". A list
         # with ANY rejected entry is applied not at all: replacing a working
         # set with a partial one, and reporting it as restored, was the
@@ -402,11 +421,14 @@ async def import_config(payload: Any, *, replace_rules: bool = True) -> dict[str
             # replacement, all or nothing.
             summary["alert_rules"] = await db.replace_alert_rules(staged)
         else:
-            for target, field, comparator, threshold, enabled, severity, note in staged:
+            for (target, field, comparator, threshold, enabled, severity,
+                 note, start, end) in staged:
                 created = await db.create_alert_rule(target, field,
                                                      comparator, threshold,
                                                      severity=severity,
-                                                     note=note)
+                                                     note=note,
+                                                     season_start=start,
+                                                     season_end=end)
                 if created and not enabled:
                     await db.set_alert_rule_enabled(int(created["id"]), False)
                 summary["alert_rules"] += 1
@@ -473,7 +495,27 @@ async def import_config(payload: Any, *, replace_rules: bool = True) -> dict[str
         await cw.save_config(cw.Config.from_dict(crawl))
         summary["crawlspace_watch"] = 1
 
-    if sum(v for v in summary.values() if isinstance(v, int)) == 0:
+    heads = payload.get("seasonal_headsups")
+    heads_applied = False
+    if isinstance(heads, dict):
+        # Cleaned the way a stored row is; the count is the rows kept.
+        from . import seasonal_headsup as sh
+        restored = sh.Config.from_dict(heads)
+        # An empty list is a real answer (the box had none when it was
+        # backed up) and clears what is here; a list whose rows were all
+        # unusable, or no list at all, changes nothing.
+        if restored.items or heads.get("items") == []:
+            # Under the routes' lock: an edit in flight holds the list it
+            # read and would save it over this one (CodeRabbit, #164).
+            async with sh.write_lock():
+                await sh.save_config(restored)
+            summary["seasonal_headsups"] = len(restored.items)
+            heads_applied = True
+
+    # A cleared heads-up list is something restored though it counts no
+    # rows: refusing here answered 400 after the clear had been written.
+    if (not heads_applied
+            and sum(v for v in summary.values() if isinstance(v, int)) == 0):
         if summary.get("alert_rules_error"):
             raise RestoreError(str(summary["alert_rules_error"]))
         raise RestoreError("nothing in that file could be restored — "

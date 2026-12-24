@@ -15,26 +15,17 @@ import datetime as _dt
 import json
 import math
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from . import db
-from .config import settings
+from . import config
+from .coerce import finite
 
 # A station whose newest observation is older than this has gone quiet:
 # no card opens on it, and an open card ends (health_watch's threshold).
 STALE_MS = 30 * 60_000
 
 
-def num(v) -> float | None:
-    """A finite float, or None — absent is not zero, and a garbled
-    reading stored as text is absent too."""
-    if isinstance(v, bool):
-        return None
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
+num = finite       # the package's one float rule (app/coerce.py); callers import it by this name
 
 
 async def load(key: str) -> dict[str, Any]:
@@ -53,10 +44,7 @@ async def save(key: str, state: dict[str, Any] | None) -> None:
 
 
 def tz() -> _dt.tzinfo:
-    try:
-        return ZoneInfo(settings.timezone)
-    except Exception:
-        return _dt.timezone.utc
+    return config.settings.tz
 
 
 def local_dt(now_ms: int) -> _dt.datetime:

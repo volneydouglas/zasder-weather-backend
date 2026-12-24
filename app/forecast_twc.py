@@ -16,10 +16,15 @@ Design rules (user decisions, 2026-08-12):
 """
 from __future__ import annotations
 
+import asyncio
+import copy
+import hashlib
 import logging
+import time
 from typing import Any
 
 import httpx
+from .coerce import finite_number
 
 log = logging.getLogger("zasder.forecast_twc")
 
@@ -47,10 +52,6 @@ _ICON_TO_WMO = {
     41: 71, 42: 73, 43: 75, 46: 71,               # snow showers → heavy
     44: 3,                                        # not available
 }
-
-
-def _num(v: Any) -> float | None:
-    return float(v) if isinstance(v, (int, float)) else None
 
 
 def transform(twc: dict[str, Any]) -> dict[str, Any]:
@@ -91,33 +92,33 @@ def transform(twc: dict[str, Any]) -> dict[str, Any]:
         days["time"].append(t[:10] if isinstance(t, str) else None)
         # Day-0's calendar max goes null after mid-afternoon (the "day" part
         # is over); the plain temperatureMax still carries a value.
-        hi = _num(at(cal_max, i))
+        hi = finite_number(at(cal_max, i))
         if hi is None:
-            hi = _num(at(alt_max, i))
-        lo = _num(at(cal_min, i))
+            hi = finite_number(at(alt_max, i))
+        lo = finite_number(at(cal_min, i))
         if lo is None:
-            lo = _num(at(alt_min, i))
+            lo = finite_number(at(alt_min, i))
         days["temperature_2m_max"].append(hi)
         days["temperature_2m_min"].append(lo)
         # Dayparts interleave day/night (2 per calendar day); either half can
         # be null (day-0 evening). Take the worst precip chance, the peak
         # wind, and prefer the daytime icon/direction.
         d_idx, n_idx = 2 * i, 2 * i + 1
-        chances = [c for c in (_num(at(dp_precip, d_idx)), _num(at(dp_precip, n_idx)))
+        chances = [c for c in (finite_number(at(dp_precip, d_idx)), finite_number(at(dp_precip, n_idx)))
                    if c is not None]
         days["precipitation_probability_max"].append(
             int(max(chances)) if chances else None)
         # Day and night halves ADD (two 12 h amounts); a day with neither
         # stays None rather than claiming a dry day the feed never called.
-        amounts = [q for q in (_num(at(dp_qpf, d_idx)), _num(at(dp_qpf, n_idx)))
+        amounts = [q for q in (finite_number(at(dp_qpf, d_idx)), finite_number(at(dp_qpf, n_idx)))
                    if q is not None]
         days["precipitation_sum"].append(round(sum(amounts), 3) if amounts else None)
-        winds = [w for w in (_num(at(dp_wind, d_idx)), _num(at(dp_wind, n_idx)))
+        winds = [w for w in (finite_number(at(dp_wind, d_idx)), finite_number(at(dp_wind, n_idx)))
                  if w is not None]
         days["wind_speed_10m_max"].append(max(winds) if winds else None)
-        wdir = _num(at(dp_dir, d_idx))
+        wdir = finite_number(at(dp_dir, d_idx))
         if wdir is None:
-            wdir = _num(at(dp_dir, n_idx))
+            wdir = finite_number(at(dp_dir, n_idx))
         days["wind_direction_10m_dominant"].append(wdir)
         icon = at(dp_icon, d_idx)
         if icon is None:
@@ -161,13 +162,144 @@ def transform(twc: dict[str, Any]) -> dict[str, Any]:
             "narrative": narrative}
 
 
+# A PWS key allows about 1,500 calls a day and 30 a minute, shared by every
+# WU endpoint. Each app asks for the forecast about every 70 s, so one
+# device alone used ~1,240 a day, and with a second device, the morning
+# report and the snapshots, Doren's key came back "401 API key is
+# throttled" and his forecast fell back to Open-Meteo (2026-12-15).
+# The 5-day forecast changes a few times an hour at most, so one answer
+# per place per FRESH_S serves every caller; after a failure the key rests
+# for COOLDOWN_S so a throttled key can recover instead of being re-hit
+# every minute.
+FRESH_S = 900.0
+COOLDOWN_S = 600.0
+# A server serves a handful of places; the cap only stops a caller cycling
+# coordinates from growing the table without end (CodeRabbit, PR #178).
+MAX_SLOTS = 64
+_CACHE: dict[tuple[float, float, str], tuple[float, dict[str, Any]]] = {}
+# key digest -> (rest until, HTTP status of the failure or 0)
+_COOLDOWN: dict[str, tuple[float, int]] = {}
+# One upstream call per slot at a time: a second caller waits for the
+# first answer instead of spending another call. Built lazily (an
+# asyncio.Lock binds to its first loop).
+_LOCKS: dict[tuple[float, float, str], asyncio.Lock] = {}
+# Callers holding or waiting on each slot's lock: a lock is dropped only
+# when nobody is on it, or a waiter woken after a cancelled holder could
+# find a fresh lock and a second caller beside it (CodeRabbit, PR #178).
+_USERS: dict[tuple[float, float, str], int] = {}
+# Its own name so tests can move this clock without moving asyncio's.
+_now = time.monotonic
+
+
+class CoolingDown(Exception):
+    """TWC failed a moment ago for this key; not asked again yet. `status`
+    is the HTTP status of that failure (0 for a timeout or a bad payload),
+    so a caller that treats 401/403 as a refused key still sees one
+    (forecast_snapshots; CodeRabbit, PR #178)."""
+
+    def __init__(self, status: int = 0) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+def _key_id(api_key: str) -> str:
+    # The cache keys on a digest, so no repr of the tables shows the key.
+    return hashlib.sha256(api_key.encode()).hexdigest()[:16]
+
+
+def _prune(now: float) -> None:
+    for slot in [k for k, (exp, _) in _CACHE.items() if exp <= now]:
+        del _CACHE[slot]
+    for kid in [k for k, (until, _) in _COOLDOWN.items() if until <= now]:
+        del _COOLDOWN[kid]
+    while len(_CACHE) >= MAX_SLOTS:
+        del _CACHE[min(_CACHE, key=lambda k: _CACHE[k][0])]
+    for slot in [k for k in _LOCKS
+                 if k not in _CACHE and not _USERS.get(k)]:
+        del _LOCKS[slot]
+
+
+def _cached(slot: tuple[float, float, str], kid: str) -> dict[str, Any] | None:
+    now = _now()
+    hit = _CACHE.get(slot)
+    if hit is not None and hit[0] > now:
+        return copy.deepcopy(hit[1])
+    rest = _COOLDOWN.get(kid)
+    if rest is not None and rest[0] > now:
+        raise CoolingDown(rest[1])
+    return None
+
+
 async def fetch(lat: float, lon: float, api_key: str) -> dict[str, Any]:
-    """Fetch + transform. Raises on any upstream problem — the caller owns
-    the Open-Meteo fallback. The key travels as a query parameter, so error
-    messages must never include the URL."""
+    """Fetch + transform, served from a short cache. Raises on any upstream
+    problem — the caller owns the Open-Meteo fallback. The key travels as a
+    query parameter, so error messages must never include the URL."""
+    kid = _key_id(api_key)
+    slot = (round(lat, 2), round(lon, 2), kid)
+    body = _cached(slot, kid)
+    if body is not None:
+        return body
+    lock = _LOCKS.setdefault(slot, asyncio.Lock())
+    _USERS[slot] = _USERS.get(slot, 0) + 1
+    try:
+        return await _fetch_locked(lock, slot, kid, lat, lon, api_key)
+    finally:
+        left = _USERS.get(slot, 1) - 1
+        if left:
+            _USERS[slot] = left
+        else:
+            _USERS.pop(slot, None)
+
+
+async def _fetch_locked(lock: asyncio.Lock, slot: tuple[float, float, str],
+                        kid: str, lat: float, lon: float,
+                        api_key: str) -> dict[str, Any]:
+    async with lock:
+        # A caller that waited here finds the first caller's answer.
+        body = _cached(slot, kid)
+        if body is not None:
+            return body
+        # The rest this request may clear on success: only one that was
+        # already over when it started, never one a newer failure for the
+        # same key set while it was in flight (CodeRabbit, PR #178).
+        seen = _COOLDOWN.get(kid)
+        try:
+            body = await _fetch_upstream(lat, lon, api_key)
+        except Exception as e:
+            status = (e.response.status_code
+                      if isinstance(e, httpx.HTTPStatusError)
+                      and e.response is not None else 0)
+            _prune(_now())
+            _COOLDOWN[kid] = (_now() + COOLDOWN_S, status)
+            # Logged once here, where the rest starts, whoever asked: the
+            # type and status only, never the exception (its URL carries
+            # the key).
+            log.warning("TWC forecast failed (%s%s); not asking again for "
+                        "%d min", type(e).__name__,
+                        f" HTTP {status}" if status else "",
+                        int(COOLDOWN_S // 60))
+            raise
+        if _COOLDOWN.get(kid) is seen:
+            _COOLDOWN.pop(kid, None)
+        _prune(_now())
+        _CACHE[slot] = (_now() + FRESH_S, body)
+        return copy.deepcopy(body)
+
+
+async def _fetch_upstream(lat: float, lon: float, api_key: str) -> dict[str, Any]:
     params = {"geocode": f"{lat},{lon}", "format": "json", "units": "e",
               "language": "en-US", "apiKey": api_key}
     async with httpx.AsyncClient(timeout=15.0) as client:
         r = await client.get(TWC_URL, params=params)
         r.raise_for_status()
         return transform(r.json())
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    _CACHE.clear()
+    _COOLDOWN.clear()
+    _LOCKS.clear()
+    _USERS.clear()

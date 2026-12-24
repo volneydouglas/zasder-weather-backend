@@ -495,6 +495,35 @@ async def test_bucketed_history_serves_lightning_peak_as_int(db_module):
 
 
 @pytest.mark.asyncio
+async def test_bucketed_history_stamps_every_row_with_an_integer(db_module):
+    """The apps decode `dateutc` as Int, and a JSON 3630000.5 fails the row.
+    A stored timestamp that is not a whole number (a REAL survives the
+    column's INTEGER affinity when it is not integral: a hand-loaded or
+    restored row) made `(dateutc_ms / bucket) * bucket + half` a REAL on
+    every bucket it fell in."""
+    db = db_module
+    await db.init_db()
+    hour = 3_600_000
+    await db.insert_observations("AA:11", [
+        {"dateutc": 1 * hour, "tempf": 70.0},
+        {"dateutc": 2 * hour, "tempf": 72.0}])
+    async with db.connect() as conn:
+        await conn.execute(
+            "UPDATE observations SET dateutc_ms = dateutc_ms + 0.5 "
+            "WHERE mac = 'AA:11' AND dateutc_ms = ?", (2 * hour,))
+        await conn.commit()
+        cur = await conn.execute(
+            "SELECT typeof(dateutc_ms) FROM observations "
+            "WHERE mac = 'AA:11' ORDER BY dateutc_ms")
+        assert [r[0] for r in await cur.fetchall()] == ["integer", "real"]
+    out = await db.history("AA:11", 0, 8 * hour)
+    assert len(out) == 2
+    for row in out:
+        assert isinstance(row["dateutc"], int), row["dateutc"]
+    assert [r["tempf"] for r in out] == [70.0, 72.0]
+
+
+@pytest.mark.asyncio
 async def test_bucketed_history_serves_closest_strike_not_the_average(db_module):
     """Distance is the one field in the bucketed SELECT whose headline value
     is the MINIMUM. A single strike three miles out is the whole story of an

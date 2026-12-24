@@ -7,8 +7,8 @@ import os
 
 
 def _reset():
-    from app import main
-    main._HEALTHZ_CACHE = None
+    from app.routers import public as _pub
+    _pub._HEALTHZ_CACHE = None
 
 
 def test_a_real_database_answers_ok(client, temp_env):
@@ -50,19 +50,19 @@ def test_a_missing_database_is_degraded_and_nothing_is_created(client, temp_env)
 
 
 def test_the_probe_is_cached_for_a_few_seconds(client, temp_env, monkeypatch):
-    from app import main
+    from app.routers import public as _pub
     _reset()
     calls = {"n": 0}
-    real = main._probe_database
+    real = _pub._probe_database
 
     def counted(path):
         calls["n"] += 1
         return real(path)
-    monkeypatch.setattr(main, "_probe_database", counted)
+    monkeypatch.setattr(_pub, "_probe_database", counted)
     assert client.get("/healthz").status_code == 200
     assert client.get("/healthz").status_code == 200
     assert calls["n"] == 1, "the second call inside the window re-probed"
-    monkeypatch.setattr(main, "HEALTHZ_CACHE_S", 0.0)
+    monkeypatch.setattr(_pub, "HEALTHZ_CACHE_S", 0.0)
     _reset()
     assert client.get("/healthz").status_code == 200
     assert client.get("/healthz").status_code == 200
@@ -75,18 +75,18 @@ def test_concurrent_probes_are_single_flight(client, temp_env, monkeypatch):
     the shared executor. One probe answers everyone."""
     import asyncio
     import time as _t
-    from app import main
+    from app.routers import public as _pub
     _reset()
-    main._HEALTHZ_LOCK = None
+    _pub._HEALTHZ_LOCK = None
     probes = []
 
     def slow_probe(path):
         probes.append(path)
         _t.sleep(0.05)
         return True
-    monkeypatch.setattr(main, "_probe_database", slow_probe)
+    monkeypatch.setattr(_pub, "_probe_database", slow_probe)
 
     async def burst():
-        return await asyncio.gather(*(main._database_healthy() for _ in range(6)))
+        return await asyncio.gather(*(_pub._database_healthy() for _ in range(6)))
     assert asyncio.run(burst()) == [True] * 6
     assert len(probes) == 1, probes

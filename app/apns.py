@@ -17,6 +17,7 @@ import jwt
 
 from . import db
 from .config import settings
+from .server_identity import SERVER_ID_KEY
 
 log = logging.getLogger("apns")
 
@@ -101,10 +102,9 @@ def valid_route(route: str | None) -> str | None:
 # Which server a push came from (2.3, Sites). The app can hold several
 # owned servers, each pushing through its own relay key to the same
 # phone; without a sender stamp a tapped report opened in whichever site
-# was in view. The value is `main.ensure_server_id()`'s UUID, read from
-# the same kv row here so this module never imports main. Shape-checked
-# like `route`: one token of safe characters, never interpolated into aps.
-SERVER_ID_KEY = "server_id"
+# was in view. The value is `server_identity.ensure_server_id()`'s UUID,
+# read from the same kv row. Shape-checked like `route`: one token of safe
+# characters, never interpolated into aps.
 _SERVER_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{8,64}$")
 
 
@@ -800,3 +800,12 @@ async def send_to_all(title: str, body: str,
     if sent == 0 and failed == 0 and pruned == 0:
         return {"sent": 0, "skipped": "no push channel for the registered tokens"}
     return {"sent": sent, "pruned": pruned, "failed": failed, "total": len(tokens)}
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _jwt_cache
+    _jwt_cache = None
+    _LA_LAST_SENT.clear()

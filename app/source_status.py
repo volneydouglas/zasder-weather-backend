@@ -240,3 +240,6 @@ def snapshot() -> list[dict[str, Any]]:
         out.append(row)
     out.sort(key=lambda d: (d["healthy"], not d["configured"], d["name"]))
     return out
+
+
+_reset_for_tests = reset

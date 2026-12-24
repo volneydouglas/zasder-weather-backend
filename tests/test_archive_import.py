@@ -404,7 +404,11 @@ def _wait_import():
     return ai.status()
 
 
-def test_the_file_door_streams_sorts_on_disk_and_sums_interval_rain(client, monkeypatch):
+def test_the_file_door_streams_sorts_on_disk_and_sums_interval_rain(client, monkeypatch, tmp_path):
+    # The upload scratch dir is this test's own, not the machine's: with
+    # parallel workers another test's in-flight sort file would be here.
+    import tempfile
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     """The same out-of-order file as the JSON door's test, sent as the file
     itself: rows are read one at a time and sorted through a SQLite file
     beside the upload, and the day counter comes out the same."""
@@ -792,6 +796,74 @@ def test_live_rain_and_imported_intervals_in_different_hours_add_up(client, monk
     assert _day_rain(mac) == pytest.approx(0.20)
 
 
+
+def test_a_replace_keeps_the_live_morning_of_a_split_day(client, monkeypatch):
+    """2.9 pre-release review: a replace refolds the whole station after
+    the interval days are totalled, and the fold takes the day's largest
+    counter. The imported counter started again from zero, so 0.10 in of
+    live rain before noon plus 0.10 in replaced after it read 0.10, not
+    0.20. The counter goes on from the live rain now, so every later
+    refold (a replace, the boot heal) reads the same total."""
+    from app import db, insights
+    monkeypatch.setattr(db.settings, "insights", True)
+    monkeypatch.setattr(db.settings, "timezone", "UTC")
+    mac = "AA:BB:CC:25:00:07"
+    rows = [ai.weewx_row({"dateTime": _RAIN_BASE // 1000 + 14 * 3600 + i * 300,
+                          "usUnits": 1, "rain": 0.05, "outTemp": 70}) for i in range(2)]
+
+    async def run():
+        await db.upsert_device(mac, {"name": "Split"})
+        await db.insert_observations(mac, [
+            {"dateutc": _RAIN_BASE + h * 3_600_000, "dailyrainin": v}
+            for h, v in ((8, 0.05), (10, 0.10))])
+        st = await ai.run_import(mac, rows, kind="weewx", replace=True)
+        assert st["state"] == "done"
+    asyncio.run(run())
+    assert _day_rain(mac) == pytest.approx(0.20)
+    asyncio.run(insights.rebuild(mac))
+    assert _day_rain(mac) == pytest.approx(0.20)
+
+
+def test_a_replace_keeps_the_totals_of_days_an_older_version_imported(client, monkeypatch):
+    """The refold reaches every day of the station, and a split day that
+    2.5 to 2.8 imported has its right total only in the rollup: its stored
+    counter restarted at zero. A replace of ANOTHER day must not take it."""
+    from app import db
+    monkeypatch.setattr(db.settings, "insights", True)
+    monkeypatch.setattr(db.settings, "timezone", "UTC")
+    mac = "AA:BB:CC:25:00:08"
+
+    def rows(day):
+        return [ai.weewx_row({"dateTime": _RAIN_BASE // 1000 + day * 86400 + 14 * 3600 + i * 300,
+                              "usUnits": 1, "rain": 0.05, "outTemp": 70}) for i in range(2)]
+
+    async def run(cancel):
+        await db.upsert_device(mac, {"name": "Older"})
+        await db.insert_observations(mac, [{"dateutc": _RAIN_BASE + 8 * 3_600_000, "dailyrainin": 0.10}])
+        await ai.run_import(mac, rows(0), kind="weewx")
+        async with db.connect() as conn:      # as the older version left it
+            for i, v in enumerate((0.05, 0.10)):
+                await conn.execute(
+                    "UPDATE observations SET dailyrainin=? WHERE mac=? AND dateutc_ms=?",
+                    (v, mac, _RAIN_BASE + 14 * 3_600_000 + i * 300_000))
+            await conn.execute("UPDATE daily_rollups SET rain_total=0.20 WHERE mac=? "
+                               "AND day='2026-09-27'", (mac,))
+            await conn.commit()
+        if cancel:
+            real = ai.rebuild_interval_days
+
+            async def cancelling(m, days, **kw):
+                if not kw:
+                    ai.JOB["cancel"] = True
+                return await real(m, days, **kw)
+            monkeypatch.setattr(ai, "rebuild_interval_days", cancelling)
+        st = await ai.run_import(mac, rows(3), kind="weewx", replace=True)
+        assert st["state"] == ("cancelled" if cancel else "done")
+    for cancel in (False, True):
+        asyncio.run(run(cancel))
+        assert _day_rain(mac) == pytest.approx(0.20), cancel
+
+
 def test_the_rebuild_pauses_between_days(client, monkeypatch):
     """Greptile, PR #52: the rebuild ran every day of a long archive in one
     transaction, holding the writer lock against live ingest. It commits
@@ -904,7 +976,11 @@ def test_the_import_doors_read_their_files_off_the_loop(client, tmp_path, monkey
     assert all(not on for _, on in seen), "a read on the loop's thread blocks it"
 
 
-def test_a_client_that_hangs_up_during_the_header_read_leaves_no_upload(client, monkeypatch):
+def test_a_client_that_hangs_up_during_the_header_read_leaves_no_upload(client, monkeypatch, tmp_path):
+    # The upload scratch dir is this test's own, not the machine's: with
+    # parallel workers another test's in-flight sort file would be here.
+    import tempfile
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
     """CodeRabbit, PR #71: once the CSV header read moved off the loop it
     became a point at which the request task can be cancelled, and
     CancelledError is not an Exception, so the `except Exception` that

@@ -25,8 +25,8 @@ gauge must drop the dimension, print a dash, and stay out of the sums.
 """
 from __future__ import annotations
 
-import math
 from typing import Any
+from .coerce import finite
 
 
 # The most rain a day can plausibly hold (ingest's dailyrainin band). A
@@ -62,14 +62,6 @@ RESET_FLOOR_IN = 0.1
 RESET_TOTAL_IN = 1.0
 
 
-def _num(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 def day_rain_in(row: Any) -> float | None:
     """The day's rainfall in inches, or None when the station never
     measured it. `row` is a daily_rollups row: a dict or a sqlite Row
@@ -83,7 +75,7 @@ def day_rain_in(row: Any) -> float | None:
 
         def get(k, default=None):
             return row[k] if k in keys else default
-    total = _num(get("rain_total"))
+    total = finite(get("rain_total"))
     if total is not None:
         return max(0.0, total)
     # 2.3: the sum of every RISE the counter took that day. This is the
@@ -96,7 +88,7 @@ def day_rain_in(row: Any) -> float | None:
     #
     # Zero is a real answer here (a dry day on a working gauge), so this
     # tests for None and not for truth.
-    rise = _num(get("yearly_rise"))
+    rise = finite(get("yearly_rise"))
     if rise is not None:
         rise = max(0.0, rise)
         return None if rise > DAY_RAIN_MAX_IN else rise
@@ -106,7 +98,7 @@ def day_rain_in(row: Any) -> float | None:
     # holds is what fell since. Kept for rows folded before yearly_rise
     # existed and not yet rebuilt (a live fold that ran out of order also
     # abandons the rise for that day and lands here).
-    first, last = _num(get("yearly_first")), _num(get("yearly_last"))
+    first, last = finite(get("yearly_first")), finite(get("yearly_last"))
     if first is not None and last is not None:
         rain = last - first if last >= first else last
         rain = max(0.0, rain)
@@ -120,7 +112,7 @@ def day_rain_in(row: Any) -> float | None:
     # that answers "reset, unknown" here is better than one that answers
     # "42 inches". `day_rain_provenance` reports it as "signature" so a
     # caller can tell a figure from this arm apart from a measured one.
-    lo, hi = _num(get("yearly_min")), _num(get("yearly_max"))
+    lo, hi = finite(get("yearly_min")), finite(get("yearly_max"))
     if lo is not None and hi is not None:
         delta = max(0.0, hi - lo)
         if delta > DAY_RAIN_MAX_IN:
@@ -173,12 +165,12 @@ def day_rain_provenance(row: Any) -> str:
 
         def get(k, default=None):
             return row[k] if k in keys else default
-    if _num(get("rain_total")) is not None:
+    if finite(get("rain_total")) is not None:
         return PROVENANCE_DAILY
-    if _num(get("yearly_rise")) is not None:
+    if finite(get("yearly_rise")) is not None:
         return PROVENANCE_RISE
-    if _num(get("yearly_first")) is not None and _num(get("yearly_last")) is not None:
+    if finite(get("yearly_first")) is not None and finite(get("yearly_last")) is not None:
         return PROVENANCE_SPAN
-    if _num(get("yearly_min")) is not None and _num(get("yearly_max")) is not None:
+    if finite(get("yearly_min")) is not None and finite(get("yearly_max")) is not None:
         return PROVENANCE_SIGNATURE
     return PROVENANCE_NONE

@@ -166,12 +166,62 @@ def test_absent_is_not_zero(client):
     d = client.get("/api/display", headers=H).json()
     c = d["stations"][0]["current"]
     assert c["tempf"] == 70.0
-    for f in ("humidity", "windspeedmph", "baromrelin", "uv", "solarradiation", "dailyrainin"):
+    for f in ("humidity", "windspeedmph", "baromrelin", "uv", "solarradiation", "dailyrainin",
+              "weeklyrainin", "monthlyrainin", "yearlyrainin"):
         assert c[f] is None, f
     st = d["stations"][0]
     assert all(v is None for v in st["series"]["windspeedmph"])
     assert all(v is None for v in st["rain_hours"])
     assert st["gust24"] is None and st["press3h"] is None
+    assert st["rose"] is None                                    # no vane, no rose
+
+
+# ── the wind rose (2.9, for the one-piece display) ────────────────────
+
+def test_the_wind_rose_counts_by_sector_and_speed_band():
+    from app import station_display as sd
+    rows = ([{"winddir": 0, "windspeedmph": 3}] * 2           # N, under 5
+            + [{"winddir": 359, "windspeedmph": 12}]          # still N (wraps), 10-15
+            + [{"winddir": 11.3, "windspeedmph": 5}]          # NNE starts at 11.25; 5 is the 5-10 band
+            + [{"winddir": 270, "windspeedmph": 40}]          # W, 20+
+            + [{"winddir": 450, "windspeedmph": 7}])          # 450 = E
+    rose = sd.wind_rose(rows)
+    assert rose["n"] == 6 and rose["calm"] == 0
+    assert rose["sectors"][0] == [2, 0, 1, 0, 0]
+    assert rose["sectors"][1] == [0, 1, 0, 0, 0]
+    assert rose["sectors"][12] == [0, 0, 0, 0, 1]
+    assert rose["sectors"][4] == [0, 1, 0, 0, 0]
+    assert len(rose["sectors"]) == 16 and rose["edges"] == [5.0, 10.0, 15.0, 20.0]
+    assert sum(map(sum, rose["sectors"])) + rose["calm"] == rose["n"]
+
+
+def test_a_still_vane_draws_no_petal_and_bad_readings_are_left_out():
+    from app import station_display as sd
+    rows = ([{"winddir": 200, "windspeedmph": 0.0}] * 5       # calm: the vane's last position
+            + [{"winddir": 90, "windspeedmph": 6}]
+            + [{"winddir": None, "windspeedmph": 6},          # no direction
+               {"winddir": 90, "windspeedmph": None},         # no speed
+               {"winddir": float("nan"), "windspeedmph": 6},
+               {"winddir": 90, "windspeedmph": -1}])          # a glitch, not a gale
+    rose = sd.wind_rose(rows)
+    assert rose["calm"] == 5 and rose["n"] == 6
+    assert sum(map(sum, rose["sectors"])) == 1 and rose["sectors"][4][1] == 1
+    assert sum(rose["sectors"][9]) == 0                       # nothing from SSW
+
+
+def test_too_few_wind_readings_is_no_rose():
+    from app import station_display as sd
+    assert sd.wind_rose([]) is None
+    assert sd.wind_rose([{"winddir": 10, "windspeedmph": 4}] * 2) is None
+    assert sd.wind_rose([{"winddir": 10, "windspeedmph": 4}] * 3) is not None
+
+
+def test_the_payload_carries_the_rose(client):
+    _seed_full(client)
+    st = client.get("/api/display", headers=H).json()["stations"][0]
+    rose = st["rose"]
+    assert rose is not None and len(rose["sectors"]) == 16
+    assert sum(map(sum, rose["sectors"])) + rose["calm"] == rose["n"] > 0
 
 
 def test_the_payload_is_built_once_per_window(client, monkeypatch):
@@ -279,7 +329,7 @@ def test_a_station_made_private_leaves_the_public_feed_at_once(public):
     r = public.put("/api/public-dashboard", headers=H, json={"macs": MAC})
     assert r.status_code == 200, r.text
     names = [s["name"] for s in public.get("/display/data").json()["stations"]]
-    assert names == ["Backyard"], names                      # no 20 s window for "Shed"
+    assert names == ["Backyard"], names                      # no cache window for "Shed"
 
 
 def test_a_failed_forecast_is_not_retried_on_every_build(client, monkeypatch):
@@ -332,6 +382,63 @@ def test_a_counter_only_gauge_gets_its_day_and_hour(client):
     _finite_or_null(d)
 
 
+def test_the_week_month_and_year_of_rain_match_current(client):
+    """2.9 (Volney, 11-08): the display shows rain for the week, month and
+    year. They are the numbers /current serves, through the same fill, so
+    a counter-only gauge's lifetime counter (10.12) is never shown as the
+    year: the year is what fell since the first reading on file."""
+    now = int(time.time() * 1000)
+    for k, total in ((20, 10.00), (10, 10.05), (0, 10.12)):
+        _post(client, now - k * 60_000, mac=THERMO, name="SDR",
+              outdoor={"tempf": 70.0}, rain={"yearly_in": total})
+    cur = client.get(f"/api/devices/{THERMO}/current", headers=H).json()
+    c = client.get("/api/display", headers=H).json()["stations"][0]["current"]
+    for f in ("weeklyrainin", "monthlyrainin", "yearlyrainin"):
+        assert cur[f] is not None, f
+        assert c[f] == pytest.approx(cur[f]), f
+    # At most what fell across these three readings (less when the run
+    # straddles New Year: the earlier readings belong to last year), and
+    # never the counter itself.
+    assert 0 <= c["yearlyrainin"] <= 0.12 + 1e-6
+    assert c["yearlyrainin"] != pytest.approx(10.12)
+
+
+def test_a_lifetime_counter_is_never_served_as_the_year(client, monkeypatch):
+    """When the ledger cannot give the year (it raised, or has no answer),
+    a counter-only gauge's raw counter must not stand in for it: 10.12 is
+    the sensor's lifetime, not this year. The year is null on the display
+    and on /current, and the counter is still there as totalrainin."""
+    from app import db, station_display as sd
+    now = int(time.time() * 1000)
+    _post(client, now, mac=THERMO, name="SDR",
+          outdoor={"tempf": 70.0}, rain={"yearly_in": 10.12})
+
+    async def no_year(mac, tz_name="UTC"):
+        return {"hourly_in": 0.0, "daily_in": 0.05, "weekly_in": None,
+                "monthly_in": None, "yearly_in": None}
+
+    async def broken(mac, tz_name="UTC"):
+        raise RuntimeError("ledger unavailable")
+
+    for stub in (no_year, broken):
+        monkeypatch.setattr(db, "rain_rollups", stub)
+        sd._reset_for_tests()
+        cur = client.get(f"/api/devices/{THERMO}/current", headers=H).json()
+        assert cur["yearlyrainin"] is None, stub.__name__
+        assert cur["totalrainin"] == pytest.approx(10.12)
+        c = client.get("/api/display", headers=H).json()["stations"][0]["current"]
+        assert c["yearlyrainin"] is None, stub.__name__
+
+
+def test_a_station_that_posts_its_own_periods_keeps_them(client):
+    now = int(time.time() * 1000)
+    _post(client, now, mac=THERMO, name="AWN", outdoor={"tempf": 70.0},
+          rain={"hourly_in": 0.0, "daily_in": 0.1, "weekly_in": 0.4,
+                "monthly_in": 1.2, "yearly_in": 8.3})
+    c = client.get("/api/display", headers=H).json()["stations"][0]["current"]
+    assert (c["weeklyrainin"], c["monthlyrainin"], c["yearlyrainin"]) == (0.4, 1.2, 8.3)
+
+
 def test_the_feels_like_line_fits_its_tile():
     """Short enough for the tile at 1280x800, and named by the air
     temperature, not the sign of the difference: dry heat reads a heat
@@ -342,6 +449,45 @@ def test_the_feels_like_line_fits_its_tile():
         assert line in js
     assert "c.tempf >= 80" in js and "c.tempf <= 50" in js
     assert "fd >= 1 ?" not in js
+
+
+def test_an_older_answer_never_replaces_a_newer_one():
+    """Requests start every REFRESH_MS whether or not the last one
+    answered, so at 10 s a slow answer can land after a newer one. Each
+    request is numbered; an older answer is dropped before it touches D,
+    and an older failure does not mark a live page as reconnecting
+    (CodeRabbit, PR #177)."""
+    js = (STATIC / "display.js").read_text()
+    body = js[js.index("function load() {"):]
+    body = body[:body.index("\n  }\n")]
+    assert "var seq = ++loadSeq;" in body
+    # Before any status message, so a late 404 cannot cover live readings.
+    answered = body[body.index("fetch(url, opts).then(function (r) {"):]
+    assert answered.index("if (seq < shownSeq) return null;") < answered.index("r.status === 401")
+    guard = "if (!data || seq < shownSeq) return;"
+    assert guard in body
+    assert body.index(guard) < body.index("shownSeq = seq;", body.index(guard)) < body.index("D = data;")
+    # A status message is an answer on screen too: an older 200 that lands
+    # after "This display link no longer works" stays off it.
+    for status in ("r.status === 401", "r.status === 404"):
+        branch = answered[answered.index(status):]
+        assert "shownSeq = seq;" in branch[:branch.index("return null;")], status
+    failed = body[body.index(".catch(function () {"):]
+    assert failed.index("if (seq < shownSeq) return;") < failed.index('classList.add("dead")')
+
+
+def test_the_rain_chart_carries_the_week_month_and_year():
+    """The page reads the three periods the feed now serves, leaves out a
+    period that is absent (never a 0.00), and draws no row when there is
+    none: a station with no gauge keeps its plain "No rain gauge" panel."""
+    js = (STATIC / "display.js").read_text()
+    for f in ("c.weeklyrainin", "c.monthlyrainin", "c.yearlyrainin"):
+        assert f in js, f
+    body = js[js.index("function rainTotals(c)"):]
+    body = body[:body.index("\n  }\n")]
+    assert ".filter(function (p) { return has(p[1]); })" in body
+    assert 'parts.length ? ' in body and ': ""' in body
+    assert ".chart .tot" in (STATIC / "index.html").read_text()
 
 
 def test_a_stale_strip_during_an_outage_is_kept_and_retried_once_per_delay(monkeypatch):
@@ -364,3 +510,70 @@ def test_a_stale_strip_during_an_outage_is_kept_and_retried_once_per_delay(monke
     assert _a.run(sd.forecast(key)) == strip
     assert len(calls) == 1
     sd._FORECAST.clear()
+
+
+def test_yesterday_is_never_todays_forecast(monkeypatch):
+    """2.9 pre-release review: the first day of the strip is drawn as
+    "Today", and a strip kept through an outage (or just past midnight)
+    still began with yesterday. Days before the PLACE's own date go; the
+    server's date is not the place's."""
+    import asyncio as _a
+    from app import station_display as sd
+    key = (33.3, -111.94)
+    strip = [{"day": f"2026-11-{d:02d}", "hi": 80.0, "lo": 55.0} for d in (7, 8, 9)]
+    at = {"now": 0.0}
+    monkeypatch.setattr(sd.time, "time", lambda: at["now"])
+
+    async def failing(lat, lon):
+        return None
+    monkeypatch.setattr(sd, "_fetch_forecast", failing)
+
+    def days(iso, offset):
+        at["now"] = __import__("datetime").datetime.fromisoformat(iso + "+00:00").timestamp()
+        sd._FORECAST.clear()
+        sd._FORECAST[key] = (at["now"] - 60, strip)
+        sd._FORECAST_ZONE[key] = sd._place_zone({"utc_offset_seconds": offset})
+        return [d["day"][-2:] for d in _a.run(sd.forecast(key))]
+    assert days("2026-11-08T05:00:00", -7 * 3600) == ["07", "08", "09"]      # still the 7th there
+    assert days("2026-11-08T07:30:00", -7 * 3600) == ["08", "09"]
+    assert days("2026-11-08T15:00:00", -7 * 3600) == ["08", "09"]
+    assert days("2026-11-12T15:00:00", -7 * 3600) == []
+    # The outage path returns the kept strip too.
+    sd._FORECAST[key] = (at["now"] - sd.FORECAST_TTL_S - 60, strip)
+    at["now"] -= 4 * 86400
+    sd._FORECAST[key] = (at["now"] - sd.FORECAST_TTL_S - 60, strip)
+    assert [d["day"][-2:] for d in _a.run(sd.forecast(key))] == ["08", "09"]
+
+
+def test_a_strip_kept_through_a_clock_change_keeps_its_own_midnight(monkeypatch):
+    """CodeRabbit, PR #180: New York on 2026-11-01. The strip was fetched
+    at UTC-4; the clocks go back; at 23:30 that evening (04:30 UTC on the
+    2nd) the old offset already said the 2nd and dropped the day the
+    screen was in."""
+    import asyncio as _a
+    from datetime import datetime
+    from app import station_display as sd
+    key = (40.71, -74.01)
+    strip = [{"day": f"2026-11-{d:02d}", "hi": 60.0, "lo": 45.0} for d in (1, 2, 3)]
+    at = {"now": 0.0}
+    monkeypatch.setattr(sd.time, "time", lambda: at["now"])
+
+    async def failing(lat, lon):
+        return None
+    monkeypatch.setattr(sd, "_fetch_forecast", failing)
+
+    def days(iso, body):
+        at["now"] = datetime.fromisoformat(iso + "+00:00").timestamp()
+        sd._FORECAST_ZONE[key] = sd._place_zone(body)
+        sd._FORECAST[key] = (at["now"] - sd.FORECAST_TTL_S - 60, strip)
+        return [d["day"][-2:] for d in _a.run(sd.forecast(key))]
+    named = {"timezone": "America/New_York", "utc_offset_seconds": -4 * 3600}
+    assert days("2026-11-01T04:30:00", named) == ["01", "02", "03"]
+    assert days("2026-11-02T04:30:00", named) == ["01", "02", "03"]
+    assert days("2026-11-02T05:30:00", named) == ["02", "03"]
+    # A name this machine does not know falls back to the offset; nonsense
+    # and nothing leave the strip alone.
+    assert days("2026-11-02T04:30:00", {**named, "timezone": "Mars/Base"}) == ["02", "03"]
+    for body in ({}, {"timezone": "Mars/Base", "utc_offset_seconds": 1e9}, {"timezone": 7}):
+        assert sd._place_zone(body) is None
+    sd._reset_for_tests()

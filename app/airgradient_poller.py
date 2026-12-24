@@ -29,6 +29,7 @@ from typing import Any
 
 from . import ingest, source_status
 from .airgradient_client import AirGradientClient
+from .coerce import finite
 
 log = logging.getLogger("airgradient-poller")
 
@@ -41,12 +42,7 @@ def synth_mac(location_id: int) -> str:
 
 
 def _num(d: dict[str, Any], key: str) -> float | None:
-    v = d.get(key)
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if f == f and abs(f) != float("inf") else None
+    return finite(d.get(key))
 
 
 def _corrected(d: dict[str, Any], key: str) -> float | None:

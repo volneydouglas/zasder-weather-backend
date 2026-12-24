@@ -35,12 +35,12 @@ from __future__ import annotations
 import importlib.util
 import os
 
-# Modules the strip script removes for the public mirror. Exactly one entry,
-# on purpose: this file IS mirrored, and the generator's residue sweep rejects
-# the names of the other private modules outright. `app.relay` is enough —
-# its absence proves the stripped build. The fuller set of private-only routes
-# is checked by bin/deploy.sh, which is not mirrored.
-_FULL_BUILD_MODULES = ("app.relay",)
+# The package the public mirror does not carry (app/private/, 2.9). One
+# entry on purpose: this file IS mirrored, and the generator's residue sweep
+# rejects the private modules' other names outright. The package's absence
+# proves the stripped build; the fuller file list is checked by
+# bin/deploy.sh, which is not mirrored.
+_FULL_BUILD_MODULES = ("app.private",)
 
 _TRUTHY = ("1", "true", "yes", "on")
 

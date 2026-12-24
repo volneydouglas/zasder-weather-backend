@@ -19,8 +19,12 @@ RUN groupadd --system --gid 1000 app \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install -r requirements.txt
+# requirements-private.txt exists only in the monorepo (app/private/'s own
+# dependencies); the public mirror has neither, and the same Dockerfile
+# builds both variants.
+COPY requirements*.txt ./
+RUN pip install -r requirements.txt \
+ && if [ -f requirements-private.txt ]; then pip install -r requirements-private.txt; fi
 
 COPY app ./app
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh

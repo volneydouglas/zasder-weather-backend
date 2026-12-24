@@ -578,3 +578,85 @@ def test_an_unknown_length_weewx_upload_reserves_the_whole_limit(client, monkeyp
     r = client.post("/api/import/weewx?mac=AA:BB:CC:00:00:78", headers=H,
                     content=chunks())
     assert r.status_code == 507, r.text
+
+
+def test_a_candidate_never_raises_the_live_chart_index_flag(client, monkeypatch, tmp_path):
+    """The chart-index probe runs on a restore's CANDIDATE while it is
+    being prepared. One too big to index inline raised the process-wide
+    "rebuild needed" flag; refused, it left the flag up, and the next good
+    restore rebuilt an index the live database did not need (CodeRabbit,
+    PR #152). Only a probe of the live database raises it, so nothing a
+    candidate does can disturb a live rebuild's own bookkeeping either."""
+    import asyncio
+    import sqlite3
+    from app import db
+    from app.config import settings
+
+    def stale(path):
+        con = sqlite3.connect(path)
+        con.execute(f"DROP INDEX {db.chart_index_name()}")
+        con.execute("CREATE INDEX idx_obs_chart ON observations (mac, dateutc_ms)")
+        con.commit(); con.close()
+    candidate = tmp_path / "upload.db"
+    con = sqlite3.connect(settings.database_path)
+    con.execute("VACUUM INTO ?", (str(candidate),))
+    con.close()
+    stale(str(candidate))
+    monkeypatch.setattr(db, "_CHART_INDEX_INLINE_MAX_ROWS", -1)   # "too big": defer
+
+    for before in (False, True):
+        db._CHART_INDEX_REBUILD_NEEDED = before
+        asyncio.run(db.init_db(path=str(candidate)))
+        assert db.chart_index_rebuild_needed() is before, "a candidate moved the live flag"
+
+    # The same file probed AS the live database does raise it: an installed
+    # candidate that needs the deferred build still gets one.
+    stale(settings.database_path)
+    db._CHART_INDEX_REBUILD_NEEDED = False
+    asyncio.run(db.init_db())
+    assert db.chart_index_rebuild_needed() is True
+    db._CHART_INDEX_REBUILD_NEEDED = False
+
+
+def test_a_live_rebuild_finishing_while_a_candidate_is_prepared_keeps_its_done(
+        client, monkeypatch, tmp_path):
+    """The interleaving itself (CodeRabbit, PR #152): a rebuild is owed
+    (flag up), a restore starts preparing a too-big candidate, and the
+    live rebuild finishes meanwhile and lowers the flag. Nothing in
+    prepare_candidate may raise it again, from the candidate's probe or
+    from a saved copy of the old value."""
+    import asyncio
+    import sqlite3
+    from app import db, restore
+    from app.config import settings
+
+    candidate = tmp_path / "upload.db"
+    con = sqlite3.connect(settings.database_path)
+    con.execute("VACUUM INTO ?", (str(candidate),))
+    con.close()
+    con = sqlite3.connect(str(candidate))
+    con.execute(f"DROP INDEX {db.chart_index_name()}")
+    con.execute("CREATE INDEX idx_obs_chart ON observations (mac, dateutc_ms)")
+    con.commit(); con.close()
+    monkeypatch.setattr(db, "_CHART_INDEX_INLINE_MAX_ROWS", -1)   # the candidate defers
+
+    real_fold = restore._fold_journal
+    seen = {}
+
+    def fold_while_the_live_rebuild_lands(path):
+        # After the candidate's probe has run, before prepare_candidate
+        # returns: the moment a write-back would clobber.
+        seen["during"] = db._CHART_INDEX_REBUILD_NEEDED
+        db._CHART_INDEX_REBUILD_NEEDED = False        # rebuild_chart_index's last line
+        return real_fold(path)
+    monkeypatch.setattr(restore, "_fold_journal", fold_while_the_live_rebuild_lands)
+
+    db._CHART_INDEX_REBUILD_NEEDED = True
+    asyncio.run(restore.prepare_candidate(candidate))
+    assert seen["during"] is True, "the live flag was still up when the rebuild landed"
+    assert db.chart_index_rebuild_needed() is False, "a finished rebuild was marked owed again"
+
+    # And with nothing owed, the deferring candidate raises nothing.
+    monkeypatch.setattr(restore, "_fold_journal", real_fold)
+    asyncio.run(restore.prepare_candidate(candidate))
+    assert db.chart_index_rebuild_needed() is False

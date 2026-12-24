@@ -16,7 +16,7 @@ no explicit session termination. Stateless: no `Mcp-Session-Id` is
 issued, so clients never have to carry one.
 
 Auth: the same `Authorization: Bearer <API_TOKEN>` gate as every other
-`/api/*` route (require_token in main.py), so a guest share token reads
+`/api/*` route (auth.require_token), so a guest share token reads
 here exactly what it reads elsewhere. The token never travels in the
 URL — the MCP authorization spec forbids query-string tokens and the
 codebase's one `?token=` exception exists only because Ecowitt firmware
@@ -41,6 +41,10 @@ from typing import Annotated, Any, Awaitable, Callable
 
 from fastapi import APIRouter, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+
+from . import readings
+from .auth import _is_limited_read, require_token
+from .macs import format_mac, is_mac
 
 log = logging.getLogger("api")
 
@@ -71,7 +75,6 @@ STORIES_MAX = 50
 REPORTS_MAX = 100
 STORMS_MAX = 50
 
-_MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$|^[0-9A-Fa-f]{12}$")
 _DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -85,11 +88,11 @@ class ToolError(Exception):
 # ───────────────────────── argument helpers ─────────────────────────
 
 def _norm_mac(raw: Any) -> str:
-    if not isinstance(raw, str) or not _MAC_RE.match(raw.strip()):
+    mac = format_mac(raw.strip()) if isinstance(raw, str) else None
+    if not is_mac(mac):
         raise ToolError("mac must be a station MAC like AA:BB:CC:DD:EE:FF "
                         "— call list_stations for the ones this server has")
-    from .ingest import _format_mac
-    return _format_mac(raw.strip())
+    return mac
 
 
 async def _known_mac(raw: Any) -> str:
@@ -194,10 +197,10 @@ async def _list_stations(args: dict, role: str) -> dict:
     dropped and the coordinates rounded to town scale, through the same
     `_strip_device_pii` the REST route uses, so the two surfaces cannot
     drift apart."""
-    from . import db, main
+    from . import db
     devices = await db.list_devices()
     if role != "owner":
-        devices = main._strip_device_pii(devices)
+        devices = readings.strip_device_pii(devices)
     out = []
     for d in devices:
         last = d.get("lastData") or {}
@@ -234,17 +237,17 @@ async def _list_stations(args: dict, role: str) -> dict:
 
 
 async def _current_conditions(args: dict, role: str) -> dict:
-    from . import db, main
+    from . import db
     mac = await _known_mac(args.get("mac"))
     obs = await db.latest_observation(mac)
     if not obs:
         raise ToolError(f"no readings stored for {mac}")
-    await main._fill_rain_periods(mac, obs)
+    await readings.fill_rain_periods(mac, obs)
     # Same strip as /api/devices/{mac}/current for a guest: the source
     # blob names the station and its exact coordinates.
     # Anything but the owner is stripped: a third role fails closed, as in
     # _list_stations (round-three review BE-F12).
-    obs = dict(obs) if role == "owner" else main._strip_observation_pii(obs)
+    obs = dict(obs) if role == "owner" else readings.strip_observation_pii(obs)
     ts = obs.get("dateutc")
     return {"mac": mac, "observed_ms": ts, "observed_iso": _iso(ts) if ts else None,
             "reading": obs}
@@ -329,9 +332,8 @@ async def _daily_summary(args: dict, role: str) -> dict:
 
 
 async def _records(args: dict, role: str) -> dict:
-    from . import main
     mac = await _known_mac(args.get("mac"))
-    return {"mac": mac, "records": await main._cached_records(mac)}
+    return {"mac": mac, "records": await readings._cached_records(mac)}
 
 
 async def _insights(args: dict, role: str) -> dict:
@@ -803,20 +805,20 @@ async def _require_read_token(request: Request, authorization: str | None) -> st
     WWW-Authenticate challenge the MCP authorization spec requires, naming
     the protected-resource metadata so a client can discover how to log
     in (RFC 9728 §5.1)."""
-    from . import main, oauth
+    from . import oauth
     bearer = authorization.removeprefix("Bearer ") if authorization else None
     role = await oauth.authenticate_access_token(bearer, request)
     if role is not None:
         return role
     try:
-        main.require_token(request, authorization)
+        require_token(request, authorization)
     except HTTPException as exc:
         if exc.status_code == 401:
             raise HTTPException(
                 status_code=401, detail=exc.detail,
                 headers={"WWW-Authenticate": oauth.www_authenticate(request)})
         raise
-    return "guest" if main._is_limited_read(authorization) else "owner"
+    return "guest" if _is_limited_read(authorization) else "owner"
 
 
 @router.post("/mcp")

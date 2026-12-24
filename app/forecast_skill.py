@@ -37,6 +37,7 @@ from typing import Any
 
 from . import db
 from .day_rain import day_rain_in
+from .coerce import finite
 
 # Leads worth scoring. The archive files 0..6; lead 0 is a nowcast for a
 # day already underway and says more about the model's assimilation than
@@ -81,14 +82,6 @@ EXCL_UNKNOWN = "coverage_unknown"       # a row without a span (pre-2.3)
 EXCL_PARTIAL = "partial_day"            # covered under MIN_COVER_HOURS
 
 
-def _num(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if f == f and f not in (float("inf"), float("-inf")) else None
-
-
 async def _calls(provider: str, since: _dt.date, lead: int,
                  near: tuple[float, float] | None = None
                  ) -> dict[str, dict[str, Any]]:
@@ -126,7 +119,7 @@ def covered(row: dict[str, Any]) -> bool | None:
     MIN_COVER_HOURS, False when they do not, None when the row carries no
     span at all (folded before 2.3, or preserved behind a thin watermark
     from before it) and the question cannot be answered."""
-    first, last = _num(row.get("obs_first_ms")), _num(row.get("obs_last_ms"))
+    first, last = finite(row.get("obs_first_ms")), finite(row.get("obs_last_ms"))
     if first is None or last is None:
         return None
     return (last - first) >= MIN_COVER_HOURS * 3_600_000
@@ -168,7 +161,7 @@ def _rain(days: list[str], calls: dict[str, dict[str, Any]],
     from . import insights as _ins
     hits = false_alarms = misses = quiet = 0
     for iso in days:
-        pop = _num(calls[iso].get("pop"))
+        pop = finite(calls[iso].get("pop"))
         rain = day_rain_in(measured[iso])
         if pop is None or rain is None:
             continue
@@ -259,8 +252,8 @@ async def _grade(ledger: _Ledger, provider: str
             # forecast waiting to be graded, not a miss.
             if d >= today:
                 continue
-            f_hi, f_lo = _num(fc.get("tmax_f")), _num(fc.get("tmin_f"))
-            a_hi, a_lo = _num(row.get("tempf_max")), _num(row.get("tempf_min"))
+            f_hi, f_lo = finite(fc.get("tmax_f")), finite(fc.get("tmin_f"))
+            a_hi, a_lo = finite(row.get("tempf_max")), finite(row.get("tempf_min"))
             if None in (f_hi, f_lo):
                 excluded[EXCL_NO_FORECAST] = excluded.get(EXCL_NO_FORECAST, 0) + 1
                 continue
@@ -378,12 +371,8 @@ STATUS_NO_LOCATION = "no_location"
 
 
 def _local_date(ms: int) -> _dt.date:
-    from zoneinfo import ZoneInfo
     from .config import settings
-    try:
-        tz: _dt.tzinfo = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = _dt.timezone.utc
+    tz: _dt.tzinfo = settings.tz
     return _dt.datetime.fromtimestamp(ms / 1000, tz).date()
 
 

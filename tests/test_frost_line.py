@@ -186,8 +186,8 @@ def _morning(monkeypatch, daily, narrative=None, source="twc"):
 
     async def fake_key():
         return "k"
-    import app.main as main
-    monkeypatch.setattr(main, "effective_wu_key", fake_key)
+    from app import integrations
+    monkeypatch.setattr(integrations, "effective_wu_key", fake_key)
 
     async def go():
         await db.set_alert_prefs(outlook_source=source)

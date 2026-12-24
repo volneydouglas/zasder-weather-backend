@@ -143,7 +143,7 @@ def test_a_counter_only_station_raining_today_is_not_a_dry_streak(client, monkey
     from zoneinfo import ZoneInfo
     from app import config, db, highlights as hl
     monkeypatch.setattr(config.settings, "timezone", "America/Phoenix")
-    monkeypatch.setattr(hl.settings, "timezone", "America/Phoenix")
+    monkeypatch.setattr(hl.config.settings, "timezone", "America/Phoenix")
     mac = "AA:BB:CC:DD:EE:52"
     today = date(2026, 9, 12)
     last_wet = today - timedelta(days=42)
@@ -196,7 +196,7 @@ def test_a_counter_only_station_ranks_its_rain_against_prior_years(client, monke
     from zoneinfo import ZoneInfo
     from app import config, db, highlights as hl
     monkeypatch.setattr(config.settings, "timezone", "America/Phoenix")
-    monkeypatch.setattr(hl.settings, "timezone", "America/Phoenix")
+    monkeypatch.setattr(hl.config.settings, "timezone", "America/Phoenix")
     mac = "AA:BB:CC:DD:EE:53"
     rows = []
     for y in range(2018, 2026):
@@ -250,7 +250,7 @@ def test_coverage_is_read_from_the_ledger(client, monkeypatch):
     from zoneinfo import ZoneInfo
     from app import config, db, highlights as hl
     monkeypatch.setattr(config.settings, "timezone", "UTC")
-    monkeypatch.setattr(hl.settings, "timezone", "UTC")
+    monkeypatch.setattr(hl.config.settings, "timezone", "UTC")
     today = date(2026, 9, 15)
     last_wet = date(2026, 8, 1)
     now_ms = int(datetime(2026, 9, 15, 16, 0, tzinfo=ZoneInfo("UTC")).timestamp() * 1000)

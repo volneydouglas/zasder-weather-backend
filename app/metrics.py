@@ -8,8 +8,8 @@ lives in main.py. No external dependency (the exposition format is trivial).
 
 from __future__ import annotations
 
-import math
 from typing import Any
+from .coerce import finite
 
 # (metric_name, HELP text, lastData field key). Names follow Prometheus
 # base-unit conventions; every series carries mac + name labels.
@@ -47,17 +47,6 @@ def _mask_mac(mac: Any) -> str:
     return ("··:" * 4 + raw[-5:]) if len(raw) >= 5 else "··"
 
 
-def _num(v: Any) -> float | None:
-    """Coerce to a FINITE float, else None. Infinity matters as much as NaN:
-    `{inf:g}` renders "inf", which is not a valid Prometheus sample value and
-    breaks the whole scrape."""
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _device_labels(d: dict[str, Any]) -> str:
     return (f'mac="{_esc_label(_mask_mac(d.get("mac")))}",'
             f'name="{_esc_label(d.get("name") or _mask_mac(d.get("mac")))}"')
@@ -82,7 +71,7 @@ def render_prometheus(devices: list[dict[str, Any]], now_ms: int) -> str:
     for name, help_text, key in _METRICS:
         block: list[str] = []
         for labels, d in labelled:
-            v = _num((d.get("lastData") or {}).get(key))
+            v = finite((d.get("lastData") or {}).get(key))
             if v is None:
                 continue
             block.append(f"{name}{{{labels}}} {v:g}")

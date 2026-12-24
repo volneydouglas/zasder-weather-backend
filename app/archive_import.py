@@ -26,6 +26,10 @@ ingest path learned it the hard way:
 - Rows insert through `db.insert_observations`, which is INSERT OR
   IGNORE on (mac, dateutc), so re-running an import is free and a file
   that overlaps what is already stored costs nothing.
+- Which is also why a wrong import could not be corrected by importing
+  the right file: the wrong rows held their timestamps. 2.9's `replace`
+  (CSV doors) clears the file's own span for that one station as it
+  goes; see run_import.
 """
 from __future__ import annotations
 
@@ -33,15 +37,15 @@ import asyncio
 import csv as _csv
 import io
 import logging
-import math
 import os
 import sqlite3
 import time
 from typing import Any, Iterable, Iterator
 
 from . import db
-from .config import settings
+from . import config
 from .ingest import _apply_plausibility_bands
+from .coerce import finite
 
 log = logging.getLogger("zasder.archive_import")
 
@@ -57,24 +61,6 @@ BATCH_PAUSE_S = 0.05
 # exactly the kind of thing that silently triples somebody's gusts.
 US, METRIC, METRICWX = 1, 16, 17
 UNIT_SYSTEMS = {"us": US, "metric": METRIC, "metricwx": METRICWX}
-
-
-def _f(v: Any) -> float | None:
-    """A real number, or nothing. Bools are not numbers here: isinstance
-    of True against int is True, and a stray boolean reached SQLite as
-    1.0 once already."""
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        if isinstance(v, str):
-            t = v.strip()
-            if not t:
-                return None
-            try:
-                v = float(t)
-            except ValueError:
-                return None
-        else:
-            return None
-    return float(v) if math.isfinite(float(v)) else None
 
 
 def c_to_f(v: float | None) -> float | None:
@@ -151,7 +137,7 @@ def weewx_row(row: dict[str, Any], *, default_system: int = US
     part way through its life, which happens when somebody edits
     weewx.conf, converts correctly on both sides of the change.
     """
-    ts = _f(row.get("dateTime"))
+    ts = finite(row.get("dateTime"))
     if ts is None or ts <= 0:
         return None
     system = row.get("usUnits")
@@ -160,14 +146,14 @@ def weewx_row(row: dict[str, Any], *, default_system: int = US
         system = default_system
     out: dict[str, Any] = {"dateutc": int(ts * 1000)}
     for column, field, kind in WEEWX_FIELDS:
-        value = convert(_f(row.get(column)), kind, system)
+        value = convert(finite(row.get(column)), kind, system)
         if value is not None:
             out[field] = value
     # WeeWX's `rain` is the accumulation during THIS interval, which is
     # not what any of our rain columns mean. Kept under its own key so it
     # survives in data_json for provenance rather than being written into
     # a column it would be a lie in ([[rain counters]]).
-    interval_rain = convert(_f(row.get("rain")), "rain", system)
+    interval_rain = convert(finite(row.get("rain")), "rain", system)
     if interval_rain is not None:
         out["intervalRainIn"] = interval_rain
     out["source"] = "weewx-import"
@@ -362,7 +348,7 @@ def csv_row(raw: dict[str, Any], mapping: dict[str, str], *, system: int = US,
         kind = FIELD_KINDS.get(field)
         if kind is None:
             continue
-        value = convert(_f(raw.get(column)), kind, system)
+        value = convert(finite(raw.get(column)), kind, system)
         if value is not None:
             out[field] = value
     out["source"] = "csv-import"
@@ -402,7 +388,7 @@ def _parse_time(value: Any, fmt: str) -> int | None:
     if not text:
         return None
     if not fmt:
-        seconds = _f(text)
+        seconds = finite(text)
         if seconds is None or seconds <= 0:
             return None
         # A 13 digit number is milliseconds already. The WU importer
@@ -415,9 +401,8 @@ def _parse_time(value: Any, fmt: str) -> int | None:
             # A file without an offset is read in the SERVER's zone,
             # which is the station's zone, because that is what somebody
             # exporting their own history meant by "14:05".
-            from zoneinfo import ZoneInfo
             try:
-                dt = dt.replace(tzinfo=ZoneInfo(settings.timezone))
+                dt = dt.replace(tzinfo=config.settings.tz)
             except Exception:
                 dt = dt.replace(tzinfo=timezone.utc)
         return int(dt.timestamp() * 1000)
@@ -428,7 +413,7 @@ def _parse_time(value: Any, fmt: str) -> int | None:
 def _band(row: dict[str, Any], label: str) -> None:
     """The live path's plausibility bands, field by field, so one bad
     reading never costs a row its good fields."""
-    if not settings.ingest_plausibility_bands:
+    if not config.settings.ingest_plausibility_bands:
         return
     dropped = _apply_plausibility_bands(row)
     if dropped:
@@ -503,6 +488,33 @@ def status() -> dict[str, Any]:
     return dict(JOB)
 
 
+def new_job_id() -> str:
+    import secrets
+    return secrets.token_hex(8)
+
+
+def announce(mac: str, *, kind: str, dry_run: bool = False,
+             replace: bool = False, job: str | None = None) -> str:
+    """A door calls this as it hands the job to its task (2.9). The task
+    does not run until the loop next turns, and until it did the status
+    route still answered with the LAST job, finished. An app that starts
+    a dry run and reads the status for its answer (the replace
+    confirmation does) could be told the previous file's numbers.
+
+    `job` names the run. The status is ONE record for the whole server,
+    so a second app can start its own dry run between this one finishing
+    and its owner reading it; the door hands the id back, the status
+    carries it, and an app acts only on the status of the job it started
+    (CodeRabbit, PR #163). Returns the id."""
+    job = job or new_job_id()
+    JOB.clear()
+    JOB.update(state="running", kind=kind, mac=mac, read=0, inserted=0,
+               started_ms=_now_ms(), dry_run=bool(dry_run), job=job)
+    if replace:
+        JOB.update(replace=True, replaced=0)
+    return job
+
+
 def cancel() -> bool:
     if JOB.get("state") == "running":
         JOB["cancel"] = True
@@ -531,9 +543,8 @@ class _DayCounter:
 
     def __init__(self) -> None:
         from datetime import datetime, timezone
-        from zoneinfo import ZoneInfo
         try:
-            self._tz = ZoneInfo(settings.timezone)
+            self._tz = config.settings.tz
         except Exception:
             self._tz = timezone.utc
         self._day: str | None = None
@@ -562,7 +573,8 @@ class _DayCounter:
 REBUILD_DAYS_PER_PAUSE = 30
 
 
-async def rebuild_interval_days(mac: str, days: Iterable[str]) -> int:
+async def rebuild_interval_days(mac: str, days: Iterable[str], *,
+                                finish: bool = False) -> int:
     """Recompute each day's interval-rain counter from the rows actually
     stored (R25-A01/A02, the 2.5 additional review). The importer's running
     sum starts at zero for every import, and the day's total is the
@@ -571,22 +583,24 @@ async def rebuild_interval_days(mac: str, days: Iterable[str]) -> int:
     OR IGNORE then dropped. Reading back the stored rows (one per
     timestamp, in time order) and their intervalRainIn fixes both, and
     running it again over the same days repairs an earlier import. Rows
-    without an interval (live readings) keep their own counter, and the
-    day's rain_total is the larger of the two. Returns the days rewritten.
+    without an interval (live readings) keep their own counter.
+
+    The imported counter goes on from live rain that came before it, so
+    the day's total is always the largest stored counter, which is what
+    every refold takes (a replace, the boot heal). Written into the
+    rollup alone, the sum of the two parts was lost at the next refold
+    (2.9 pre-release review). Returns the days rewritten. `finish` runs
+    to the end whatever the job's cancel says.
     """
-    from datetime import datetime, timedelta, timezone
-    from zoneinfo import ZoneInfo
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
+    from datetime import datetime, timedelta
+    tz = config.settings.tz
     done = 0
     for n, day in enumerate(sorted(set(days))):
         # One day per transaction, paced like the insert batches (Greptile,
         # PR #52): a decade of archive is thousands of days, and one
         # transaction over all of them held the writer lock against live
         # ingest. A cancel stops between days; every day done is whole.
-        if JOB.get("cancel"):
+        if JOB.get("cancel") and not finish:
             break
         if n and n % REBUILD_DAYS_PER_PAUSE == 0:
             await asyncio.sleep(BATCH_PAUSE_S)
@@ -599,22 +613,17 @@ async def rebuild_interval_days(mac: str, days: Iterable[str]) -> int:
                 "json_extract(data_json, '$.intervalRainIn') AS inc "
                 "FROM observations WHERE mac = ? AND dateutc_ms >= ? "
                 "AND dateutc_ms < ? ORDER BY dateutc_ms", (mac, lo, hi))).fetchall()
-            running = 0.0
             live_max: float | None = None
-            int_span: list[int] = []
+            intervals: list[tuple[int, float]] = []
             live_span: list[int] = []
             for r in rows:
                 inc = r["inc"]
                 if isinstance(inc, (int, float)):
-                    running = round(running + max(0.0, float(inc)), 4)
-                    int_span.append(int(r["dateutc_ms"]))
-                    await conn.execute(
-                        "UPDATE observations SET dailyrainin = ? "
-                        "WHERE mac = ? AND dateutc_ms = ?", (running, mac, r["dateutc_ms"]))
+                    intervals.append((int(r["dateutc_ms"]), max(0.0, float(inc))))
                 elif isinstance(r["dailyrainin"], (int, float)):
                     live_max = max(live_max or 0.0, float(r["dailyrainin"]))
                     live_span.append(int(r["dateutc_ms"]))
-            if not int_span:
+            if not intervals:
                 continue
             # A live dailyrainin counts from local midnight, so only live
             # readings that all come BEFORE the imported intervals add to
@@ -622,10 +631,14 @@ async def rebuild_interval_days(mac: str, days: Iterable[str]) -> int:
             # after is 0.20). Live readings after the intervals already hold
             # that earlier rain, and overlapping ones describe the same rain:
             # the larger stands.
-            if live_max is not None and max(live_span) < min(int_span):
-                total = round(live_max + running, 4)
-            else:
-                total = max(running, live_max or 0.0)
+            before = live_max is not None and max(live_span) < intervals[0][0]
+            running = live_max if before else 0.0
+            for at, inc in intervals:
+                running = round(running + inc, 4)
+                await conn.execute(
+                    "UPDATE observations SET dailyrainin = ? "
+                    "WHERE mac = ? AND dateutc_ms = ?", (running, mac, at))
+            total = max(running, live_max or 0.0)
             try:
                 await conn.execute(
                     "UPDATE daily_rollups SET rain_total = ? WHERE mac = ? AND day = ?",
@@ -660,23 +673,203 @@ def day_counter_from_intervals(rows: Iterable[dict], *,
         yield row
 
 
+# ── replacing a span (2.9) ────────────────────────────────────────────
+
+# "Do these temperatures look like Celsius?" (2.9, Ken Dreyfuss: a °C file
+# imported as US units stored thirteen October days of 14 °F afternoons,
+# and nothing said so.) A warning, never a conversion: the file's units
+# are the person's to state. Asked only of a file declared US, and only
+# with enough readings to mean something. An outdoor column whose every
+# value is at or under 45 is either a cold stretch in °F or an ordinary
+# one in °C; an indoor column like that is almost never °F.
+CELSIUS_MIN_READINGS = 12
+CELSIUS_MAX_F = 45.0
+
+
+def celsius_suspected(count: int, highest: float | None) -> bool:
+    return (count >= CELSIUS_MIN_READINGS and highest is not None
+            and highest <= CELSIUS_MAX_F)
+
+
+class _TempWatch:
+    """The range of the outdoor (else indoor) temperatures a US-declared
+    file carried, as the file wrote them."""
+
+    def __init__(self) -> None:
+        self.n = {"tempf": 0, "tempinf": 0}
+        self.lo: dict[str, float] = {}
+        self.hi: dict[str, float] = {}
+
+    def see(self, row: dict[str, Any]) -> None:
+        for f in ("tempf", "tempinf"):
+            v = row.get(f)
+            if isinstance(v, (int, float)):
+                self.n[f] += 1
+                self.lo[f] = min(self.lo.get(f, v), v)
+                self.hi[f] = max(self.hi.get(f, v), v)
+
+    def report(self) -> dict[str, Any]:
+        f = "tempf" if self.n["tempf"] else "tempinf"
+        if not self.n[f]:
+            return {"celsius_suspected": False}
+        return {"celsius_suspected": celsius_suspected(self.n[f], self.hi[f]),
+                "temp_lo": round(self.lo[f], 1), "temp_hi": round(self.hi[f], 1)}
+
+
+def _local_day(ms: int) -> str:
+    from datetime import datetime, timezone
+    return (datetime.fromtimestamp(ms / 1000, timezone.utc)
+            .astimezone(config.settings.tz).strftime("%Y-%m-%d"))
+
+
+class ReplaceRefused(Exception):
+    """A replace that cannot be done safely; nothing was cleared."""
+
+
+async def _stored_in_span(mac: str, lo: int, hi: int) -> int:
+    async with db.connect() as conn:
+        row = await (await conn.execute(
+            "SELECT COUNT(*) FROM observations WHERE mac = ? "
+            "AND dateutc_ms >= ? AND dateutc_ms <= ?", (mac, lo, hi))).fetchone()
+    return int(row[0] or 0)
+
+
+async def _replace_guard(first_ms: int) -> str | None:
+    """Before the first row is cleared: refuse a span the rollups could not
+    be refolded for, and mark the rollups dirty so a process that dies
+    part way through is healed at the next boot. Returns the marker this
+    import set (None when one was already there, or insights is off)."""
+    if not config.settings.insights:
+        return None
+    from . import insights
+    wm_day = await insights._thin_watermark_day(db)
+    if wm_day:
+        from datetime import datetime, timezone
+        first_day = (datetime.fromtimestamp(first_ms / 1000, timezone.utc)
+                     .astimezone(config.settings.tz).strftime("%Y-%m-%d"))
+        if first_day < wm_day:
+            raise ReplaceRefused(
+                f"this server thinned its history before {wm_day}, and the daily "
+                f"figures for days before that cannot be rebuilt; the file starts "
+                f"{first_day}. Nothing was changed.")
+    nonce = f"import-replace-{time.time_ns()}"
+    async with db.connect() as conn:
+        await conn.execute(
+            "INSERT INTO server_kv (k, v) VALUES ('rollups_dirty', ?) "
+            "ON CONFLICT(k) DO NOTHING", (nonce,))
+        await conn.commit()
+    return nonce if await db.get_kv("rollups_dirty") == nonce else None
+
+
+async def _rain_totals(mac: str) -> dict[str, Any]:
+    """Each day's rain total as the rollup holds it; None where unmeasured."""
+    async with db.connect() as conn:
+        rows = await (await conn.execute(
+            "SELECT day, rain_total FROM daily_rollups WHERE mac = ?", (mac,))).fetchall()
+    return {r["day"]: r["rain_total"] for r in rows}
+
+
+async def _refold_after_replace(mac: str, marker: str | None) -> None:
+    """The station's rollups from what is stored now. The removed rows were
+    folded when they arrived and a fold cannot be undone, so the whole
+    station is rebuilt (staged and swapped: the live ledger serves
+    throughout). The dirty marker comes off only after it succeeds; left
+    in place, records read raw and the boot heal rebuilds."""
+    db.invalidate_caches(mac)
+    if not config.settings.insights:
+        return
+    from . import insights
+    had = await _rain_totals(mac)
+    await insights.rebuild(mac)
+    # A split day imported by 2.5 to 2.8 has its right total only in the
+    # rollup: its stored counter began again at zero, so the refold just
+    # read it low. Those days are the ones that fell; recomputing one from
+    # its rows is right whatever made it fall.
+    now = await _rain_totals(mac)
+    fell = [d for d, v in had.items() if v is not None and d in now and (now[d] or 0.0) < v - 1e-6]
+    if fell:
+        await rebuild_interval_days(mac, fell, finish=True)
+    if marker is not None:
+        async with db.connect() as conn:
+            await conn.execute(
+                "DELETE FROM server_kv WHERE k = 'rollups_dirty' AND v = ?",
+                (marker,))
+            await conn.commit()
+    db.invalidate_caches(mac)
+
+
 async def run_import(mac: str, rows: Iterable[dict], *, kind: str,
                      dry_run: bool = False,
                      ordered: bool = True,
-                     spill_dir: str | None = None) -> dict[str, Any]:
+                     spill_dir: str | None = None,
+                     replace: bool = False,
+                     us_units: bool = False,
+                     job: str | None = None) -> dict[str, Any]:
     """Insert an archive, paced, with the job dict carrying progress.
 
     Paced on purpose. A decade of five minute archives is about a million
     rows, and an unpaced bulk write holds the SQLite writer long enough
     to take live ingest down with it, which this project has done to
     itself once already and does not intend to repeat.
+
+    `replace` (2.9) clears what this station has stored between the
+    file's first and last timestamp and puts the file's rows there.
+    Nothing is cleared until the WHOLE file has been read and sorted, so
+    a file that does not parse, or holds no usable row, changes nothing.
+    Then each batch is one transaction that deletes the stored rows up to
+    its own last timestamp and inserts its own (db.replace_observations),
+    so the span is never empty and the writer is never held for longer
+    than one batch; a cancel or a crash leaves the span replaced up to
+    the last batch and untouched after it, and running the file again
+    finishes it. Only this station, only that span.
     """
-    JOB.clear()
-    JOB.update(state="running", kind=kind, mac=mac, read=0, inserted=0,
-               started_ms=_now_ms(), dry_run=bool(dry_run))
+    announce(mac, kind=kind, dry_run=dry_run, replace=replace, job=job)
     batch: list[dict] = []
     spilled: str | None = None
+    watch = _TempWatch() if us_units else None
+    marker: str | None = None
+    touched = False          # a replace batch has been written
+    first_ms: int | None = None
+    last_ms: int | None = None
+    cleared_through: int | None = None
+
+    async def flush() -> None:
+        nonlocal batch, marker, touched, cleared_through
+        if not batch or dry_run:
+            batch = []
+            return
+        if not replace:
+            JOB["inserted"] += await db.insert_observations(mac, batch, received=False)
+            batch = []
+            return
+        through = int(batch[-1]["dateutc"])
+        if cleared_through is None:
+            marker = await _replace_guard(int(batch[0]["dateutc"]))
+            cleared_through = int(batch[0]["dateutc"]) - 1
+        touched = True
+        if through > cleared_through:
+            removed, added = await db.replace_observations(
+                mac, batch, after_ms=cleared_through, through_ms=through)
+            cleared_through = through
+        else:
+            # Every row shares the last batch's final timestamp: there is
+            # nothing left to clear, and the first of them already stands.
+            removed, added = 0, await db.insert_observations(mac, batch, received=False)
+        JOB["replaced"] += removed
+        JOB["inserted"] += added
+        batch = []
+
+    async def settle() -> None:
+        """What a replace owes once rows have changed, cancelled or not."""
+        if touched:
+            await _refold_after_replace(mac, marker)
+
     try:
+        if replace and ordered:
+            # A replace clears as far as each batch reaches, which only
+            # means something in time order, and only after the whole
+            # source has been read. Sorting does both.
+            ordered = False
         if not ordered and spill_dir:
             # Off the event loop: parsing and indexing the whole file happens
             # before the first row can come back (Greptile, PR #48).
@@ -700,19 +893,42 @@ async def run_import(mac: str, rows: Iterable[dict], *, kind: str,
         for row in day_counter_from_intervals(rows, ordered=ordered, counter=counter,
                                               spill_dir=spill_dir):
             if JOB.get("cancel"):
+                await settle()
                 JOB.update(state="cancelled", finished_ms=_now_ms())
                 return status()
+            at = row.get("dateutc")
+            if isinstance(at, (int, float)):
+                first_ms = int(at) if first_ms is None else min(first_ms, int(at))
+                last_ms = int(at) if last_ms is None else max(last_ms, int(at))
+            if watch is not None:
+                watch.see(row)
             batch.append(row)
             JOB["read"] += 1
             if len(batch) >= BATCH_ROWS:
-                if not dry_run:
-                    JOB["inserted"] += await db.insert_observations(mac, batch, received=False)
-                batch = []
+                await flush()
                 await asyncio.sleep(BATCH_PAUSE_S)
-        if batch and not dry_run:
-            JOB["inserted"] += await db.insert_observations(mac, batch, received=False)
-        if not dry_run and counter.days:
-            await rebuild_interval_days(mac, counter.days)
+        await flush()
+        if first_ms is not None and last_ms is not None:
+            JOB.update(first_ms=first_ms, last_ms=last_ms)
+            if dry_run:
+                # What the person reads before agreeing to a replace: how
+                # much this station already holds between the file's ends.
+                JOB["in_span"] = await _stored_in_span(mac, first_ms, last_ms)
+        if watch is not None:
+            JOB.update(watch.report())
+        days = set(counter.days)
+        if touched and first_ms is not None and last_ms is not None:
+            # The two days the span ends in can keep rows from outside it,
+            # and those rows' day counters were summed over intervals the
+            # replace has just removed (CodeRabbit, PR #163: three 0.1 in
+            # intervals, the middle one replaced by a row with no rain,
+            # and the last still read 0.3). The file may bring no interval
+            # of its own, so they are named here. Days inside the span
+            # hold only the file's rows, which were summed in order.
+            days |= {_local_day(first_ms), _local_day(last_ms)}
+        if not dry_run and days:
+            await rebuild_interval_days(mac, days)
+        await settle()
         # A cancel during the rebuild leaves the remaining days as the
         # running sum wrote them: report it as cancelled, not done
         # (Greptile, PR #52). Importing the same file again finishes them.
@@ -723,14 +939,20 @@ async def run_import(mac: str, rows: Iterable[dict], *, kind: str,
     except asyncio.CancelledError:
         # Not an Exception: without this the job read "running" until a
         # restart and every later import was refused as already running.
+        # A replace cut off here keeps its dirty marker: the boot heal
+        # refolds the rollups.
         JOB.update(state="cancelled", finished_ms=_now_ms())
         raise
-    except SortSpaceError as e:
+    except (SortSpaceError, ReplaceRefused) as e:
         log.warning("%s import stopped: %s", kind, e)
         JOB.update(state="error", error=str(e), finished_ms=_now_ms())
     except Exception as e:
         log.exception("%s import failed", kind)
         JOB.update(state="error", error=str(e), finished_ms=_now_ms())
+        if touched:
+            # Rows changed and the refold did not finish: the marker
+            # stays, records read raw, the boot heal rebuilds.
+            db.invalidate_caches(mac)
     finally:
         if spilled is not None:
             try:
@@ -739,3 +961,17 @@ async def run_import(mac: str, rows: Iterable[dict], *, kind: str,
                 pass
         release()
     return status()
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _TASK
+    release()
+    _TASK = None
+    # The status table is a non-empty literal mutated in place; a test that
+    # ends "done" or "cancelled" must not answer the next test's status()
+    # (CodeRabbit, PR #149).
+    JOB.clear()
+    JOB["state"] = "idle"

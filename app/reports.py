@@ -21,8 +21,8 @@ Rules that bite here:
 """
 from __future__ import annotations
 
-import math
 from typing import Any
+from .coerce import finite
 
 # Report kinds. The list endpoint filters on these; the apps switch on
 # them. New kinds append — a kind the app does not know renders as a
@@ -65,20 +65,8 @@ def clamp_retention(n: Any) -> int:
     return max(MIN_ROWS, min(MAX_ROWS_CEILING, v))
 
 
-def _num(v: Any) -> float | None:
-    """A finite float, or None. Guards the wire against NaN/inf, which is
-    not JSON and decodes to garbage on the phone (the story-card lesson)."""
-    if v is None or isinstance(v, bool):
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 def _int(v: Any) -> int | None:
-    f = _num(v)
+    f = finite(v)
     return int(f) if f is not None else None
 
 
@@ -91,18 +79,18 @@ def morning_payload(report: Any) -> dict[str, Any]:
         "date_label": report.date_label,
         "stations": [
             {"name": s.name,
-             "tmax_f": _num(s.tmax_f), "tmin_f": _num(s.tmin_f),
-             "feels_max_f": _num(getattr(s, "feels_max_f", None)),
-             "rain_in": _num(s.rain_in), "gust_mph": _num(s.gust_mph),
-             "humidity_lo": _num(s.humidity_lo),
-             "humidity_hi": _num(s.humidity_hi),
-             "uv_max": _num(s.uv_max)}
+             "tmax_f": finite(s.tmax_f), "tmin_f": finite(s.tmin_f),
+             "feels_max_f": finite(getattr(s, "feels_max_f", None)),
+             "rain_in": finite(s.rain_in), "gust_mph": finite(s.gust_mph),
+             "humidity_lo": finite(s.humidity_lo),
+             "humidity_hi": finite(s.humidity_hi),
+             "uv_max": finite(s.uv_max)}
             for s in report.stations],
         "alerts": [{"when": a.when, "title": a.title, "severity": a.severity}
                    for a in report.alerts],
         "outlook": None if report.outlook is None else {
-            "hi_f": _num(report.outlook.hi_f),
-            "lo_f": _num(report.outlook.lo_f),
+            "hi_f": finite(report.outlook.hi_f),
+            "lo_f": finite(report.outlook.lo_f),
             "precip_pct": _int(report.outlook.precip_pct),
             "sky": report.outlook.sky,
             "narrative": report.outlook.narrative,
@@ -136,12 +124,12 @@ def _spread_field(f: dict[str, Any]) -> dict[str, Any]:
         "key": str(f["key"]),
         "label": str(f["label"]),
         "unit": str(f.get("unit") or ""),
-        "min": _num(f["min"]),
+        "min": finite(f["min"]),
         "min_station": str(f["min_station"]),
-        "max": _num(f["max"]),
+        "max": finite(f["max"]),
         "max_station": str(f["max_station"]),
-        "spread": _num(f["spread"]),
-        "consensus": _num(f["consensus"]),
+        "spread": finite(f["spread"]),
+        "consensus": finite(f["consensus"]),
         "n": _int(f["n"]),
     }
 
@@ -209,16 +197,16 @@ def storm_payload(station_name: str, summary: Any,
         "station": station_name,
         "started_ms": _int(getattr(summary, "started_ms", None)),
         "ended_ms": _int(getattr(summary, "ended_ms", None)),
-        "total_in": _num(getattr(summary, "total_in", None)),
-        "peak_rate_in_hr": _num(getattr(summary, "peak_rate_in_hr", None)),
-        "max_gust_mph": _num(getattr(summary, "max_gust_mph", None)),
-        "min_tempf": _num(getattr(summary, "min_tempf", None)),
-        "max_tempf": _num(getattr(summary, "max_tempf", None)),
-        "pre_tempf": _num(cap.get("pre_tempf")),
-        "post_tempf": _num(cap.get("post_tempf")),
-        "temp_drop_f": _num(cap.get("temp_drop_f")),
-        "pressure_change_inhg": _num(cap.get("pressure_change_inhg")),
-        "dew_change_f": _num(cap.get("dew_change_f")),
+        "total_in": finite(getattr(summary, "total_in", None)),
+        "peak_rate_in_hr": finite(getattr(summary, "peak_rate_in_hr", None)),
+        "max_gust_mph": finite(getattr(summary, "max_gust_mph", None)),
+        "min_tempf": finite(getattr(summary, "min_tempf", None)),
+        "max_tempf": finite(getattr(summary, "max_tempf", None)),
+        "pre_tempf": finite(cap.get("pre_tempf")),
+        "post_tempf": finite(cap.get("post_tempf")),
+        "temp_drop_f": finite(cap.get("temp_drop_f")),
+        "pressure_change_inhg": finite(cap.get("pressure_change_inhg")),
+        "dew_change_f": finite(cap.get("dew_change_f")),
     }
 
 
@@ -266,15 +254,15 @@ def noaa_payload(kind: str, mac: str, station: str, year: int,
         "day": day,
         "text": text,
         "days": _int(numbers.get("days")),
-        "mean_f": _num(numbers.get("mean_f")),
-        "high_f": _num(numbers.get("high_f")),
+        "mean_f": finite(numbers.get("mean_f")),
+        "high_f": finite(numbers.get("high_f")),
         "high_day": numbers.get("high_day"),
-        "low_f": _num(numbers.get("low_f")),
+        "low_f": finite(numbers.get("low_f")),
         "low_day": numbers.get("low_day"),
-        "rain_in": _num(numbers.get("rain_in")),
-        "hdd": _num(numbers.get("hdd")),
-        "cdd": _num(numbers.get("cdd")),
-        "gust_mph": _num(numbers.get("gust_mph")),
+        "rain_in": finite(numbers.get("rain_in")),
+        "hdd": finite(numbers.get("hdd")),
+        "cdd": finite(numbers.get("cdd")),
+        "gust_mph": finite(numbers.get("gust_mph")),
     }
 
 
@@ -329,10 +317,10 @@ def outlook_payload(report: Any) -> dict[str, Any]:
         "date_label": report.date_label,
         "for_date": report.for_date,
         "when": report.when,
-        "hi_f": _num(report.hi_f),
-        "lo_f": _num(report.lo_f),
+        "hi_f": finite(report.hi_f),
+        "lo_f": finite(report.lo_f),
         "precip_pct": _int(report.precip_pct),
-        "wind_max_mph": _num(report.wind_max_mph),
+        "wind_max_mph": finite(report.wind_max_mph),
         "sky": report.sky,
         "narrative": report.narrative,
         "sunrise": report.sunrise,
@@ -397,17 +385,17 @@ def sky_payload(*, headline: str, body: str, verdict: str, score: float,
         "headline": headline,
         "body": body,
         "verdict": verdict,
-        "score": _num(score),
+        "score": finite(score),
         "reasons": [str(r) for r in reasons],
         "sunset": sunset,
         "sunrise_next": sunrise_next,
         "moon_phase": moon_phase,
-        "moon_illumination": _num(moon_illumination),
+        "moon_illumination": finite(moon_illumination),
         "moon_up": bool(moon_up) if moon_up is not None else None,
-        "cloud_pct": _num(getattr(inputs, "cloud_pct", None)),
-        "humidity_pct": _num(getattr(inputs, "humidity_pct", None)),
-        "dew_spread_f": _num(getattr(inputs, "dew_spread_f", None)),
-        "wind_mph": _num(getattr(inputs, "wind_mph", None)),
+        "cloud_pct": finite(getattr(inputs, "cloud_pct", None)),
+        "humidity_pct": finite(getattr(inputs, "humidity_pct", None)),
+        "dew_spread_f": finite(getattr(inputs, "dew_spread_f", None)),
+        "wind_mph": finite(getattr(inputs, "wind_mph", None)),
     }
 
 

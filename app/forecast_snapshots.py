@@ -49,12 +49,11 @@ import logging
 import math
 import time
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
 from . import db
-from .config import settings
+from . import config
 
 log = logging.getLogger("forecast-snap")
 
@@ -115,7 +114,7 @@ STATUS_KEY_REFUSED = "key_refused"
 async def twc_key() -> str | None:
     """The key /api/forecast uses for TWC: set from the app (server_kv),
     else the environment. None means TWC cannot be fetched OR archived."""
-    return await db.get_kv("wu_api_key") or settings.wu_api_key
+    return await db.get_kv("wu_api_key") or config.settings.wu_api_key
 
 
 def coords_device(devices: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -163,7 +162,7 @@ def _om_params(lat: float, lon: float) -> dict[str, Any]:
         "latitude": lat, "longitude": lon,
         "daily": ",".join(_DAILY_FIELDS),
         "temperature_unit": "fahrenheit", "precipitation_unit": "inch",
-        "forecast_days": 7, "timezone": settings.timezone,
+        "forecast_days": 7, "timezone": config.settings.timezone,
     }
 
 
@@ -273,8 +272,13 @@ async def _fetch_twc(lat: float, lon: float) -> dict[str, Any] | None:
     try:
         from . import forecast_twc
         daily = (await forecast_twc.fetch(lat, lon, key)).get("daily")
-    except httpx.HTTPStatusError as e:
-        code = e.response.status_code if e.response is not None else 0
+    except (httpx.HTTPStatusError, forecast_twc.CoolingDown) as e:
+        # A key resting after the forecast route's 401 is still a refused
+        # key here (CodeRabbit, PR #178).
+        if isinstance(e, forecast_twc.CoolingDown):
+            code = e.status
+        else:
+            code = e.response.status_code if e.response is not None else 0
         if code in (401, 403):
             await db.set_kv(_KV_TWC_REFUSED, json.dumps(
                 {"ms": now_ms, "key": _key_mark(key), "status": code}))
@@ -345,10 +349,7 @@ async def check(devices: list[dict[str, Any]], now_ms: int) -> None:
     # otherwise costs an inline 15s HTTP attempt on EVERY alert tick until
     # it recovers. Worst case for a snapshot archive: one ~6h beat missed.
     await db.set_kv(_KV_LAST, str(now_ms))
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = _dt.timezone.utc
+    tz = config.settings.tz
     today = _dt.datetime.fromtimestamp(now_ms / 1000, tz).date()
     # Looked up at call time, not bound at import: the test fixture swaps
     # the fetchers on the module.

@@ -9,23 +9,56 @@ import os
 
 # These modules don't read env at import time, so we can import them directly.
 os.environ.setdefault("API_TOKEN", "test-api-token")
-from app import ingest
+import pytest
+
+from app import ingest, macs
+from app.coerce import finite, finite_number
 
 
-# ───────────────────────── _format_mac ─────────────────────────
+# ───────────────────────── format_mac ─────────────────────────
+# One normaliser for the package (2.9, app/macs.py): the three wrappers
+# that used to sit in ingest, mcp and the Ecowitt cloud poller are pinned
+# here side by side so the unification is provably behaviour-neutral.
 
 def test_format_mac_uppercase_colonized():
-    assert ingest._format_mac("24c86e0a66f5") == "24:C8:6E:0A:66:F5"
+    assert macs.format_mac("24c86e0a66f5") == "24:C8:6E:0A:66:F5"
 
 def test_format_mac_already_colonized_passthrough():
-    assert ingest._format_mac("AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"
+    assert macs.format_mac("AA:BB:CC:DD:EE:FF") == "AA:BB:CC:DD:EE:FF"
 
 def test_format_mac_non_mac_passthrough():
     # Custom IDs that aren't 12-hex are kept verbatim
-    assert ingest._format_mac("ecowitt-gw1100-XYZ") == "ecowitt-gw1100-XYZ"
+    assert macs.format_mac("ecowitt-gw1100-XYZ") == "ecowitt-gw1100-XYZ"
 
 def test_format_mac_empty_returns_empty():
-    assert ingest._format_mac("") == ""
+    assert macs.format_mac("") == ""
+    assert macs.format_mac(None) == ""          # a missing id, not "None"
+
+def test_is_mac_accepts_only_the_canonical_form():
+    assert macs.is_mac("AA:BB:CC:DD:EE:FF")
+    assert not macs.is_mac("aa:bb:cc:dd:ee:ff")   # format_mac first
+    assert not macs.is_mac("AABBCCDDEEFF")
+    assert not macs.is_mac("ecowitt-gw1100-XYZ")
+    assert not macs.is_mac("") and not macs.is_mac(None)
+
+def test_mcp_norm_mac_normalises_or_refuses():
+    """The MCP tools' wrapper: any MAC shape (padded, lower, compact)
+    becomes the storage key; anything else is a ToolError, never a key."""
+    from app import mcp
+    assert mcp._norm_mac(" aa:bb:cc:dd:ee:ff ") == "AA:BB:CC:DD:EE:FF"
+    assert mcp._norm_mac("aabbccddeeff") == "AA:BB:CC:DD:EE:FF"
+    for junk in ("not-a-mac", "", None, 42, "AA:BB:CC:DD:EE", "AA:BB:CC:DD:EE:FF:00"):
+        with pytest.raises(mcp.ToolError):
+            mcp._norm_mac(junk)
+
+def test_ecowitt_normalize_mac_normalises_or_returns_none():
+    """The cloud poller's wrapper: the same shapes become the key; junk
+    is None so it can never become a device row."""
+    from app import ecowitt_cloud_poller as ecp
+    assert ecp._normalize_mac(" 88f155050000 ") == "88:F1:55:05:00:00"
+    assert ecp._normalize_mac("88:f1:55:05:d1:63") == "88:F1:55:05:D1:63"
+    for junk in ("not-a-mac", "", None, "88:F1:55:05:D1"):
+        assert ecp._normalize_mac(junk) is None
 
 
 # ───────────────────────── _flatten ─────────────────────────
@@ -51,6 +84,48 @@ def test_flatten_maps_outdoor_fields():
 def test_flatten_handles_z_suffix_iso():
     flat = ingest._flatten({**_payload(tempf=70), "timestamp_utc": "2026-05-14T01:09:47Z"})
     assert flat["dateutc"] == 1778720987000  # same instant
+
+def test_flatten_drops_a_reading_past_the_real_age_limit(real_past_horizon):
+    """conftest lifts the age limit for the rest of the suite (fixed dates
+    would otherwise age out); this is the one place the real 400 days is
+    exercised, each side of the edge."""
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+
+    def at(days):
+        ts = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return ingest._flatten({**_payload(tempf=70), "timestamp_utc": ts})
+
+    assert real_past_horizon == 400 * 86_400_000
+    assert at(399) is not None and at(399)["tempf"] == 70
+    assert at(401) is None
+
+
+def test_fixed_dates_do_not_age_out_of_this_suite():
+    """The other half of the same conftest fixture: a reading decades old
+    still flattens, so a literal 2026 date never turns a test red."""
+    flat = ingest._flatten({**_payload(tempf=70),
+                            "timestamp_utc": "2001-01-01T00:00:00Z"})
+    assert flat is not None and flat["tempf"] == 70
+
+
+def test_flatten_takes_the_indoor_battery_from_the_batteries_block():
+    """The LilyGO relay files a paired indoor tower's battery under
+    `batteries.battin` (tower_pair.h). `battin` is always in the row, as
+    None when the post has no `device.battery_hub`, and the passthrough
+    skipped any key already there, so that flag never reached the server
+    while the channel form (`batt1`) did (found on mirror issue 10)."""
+    low = ingest._flatten({**_payload(tempf=70), "indoor": {"tempf": 68.0},
+                           "batteries": {"battin": 0, "batt1": 1}})
+    assert low["battin"] == 0 and low["batt1"] == 1
+    # The hub's own flag still wins when the post carries one.
+    p = _payload(tempf=70)
+    p["device"]["battery_hub"] = "normal"
+    assert ingest._flatten({**p, "batteries": {"battin": 0}})["battin"] == 1
+    # A None slot is not an open door for a core metric (R11).
+    planted = ingest._flatten({**_payload(humidity=40), "extra": {"tempf": 999}})
+    assert planted["tempf"] is None
+
 
 def test_flatten_returns_none_on_missing_timestamp():
     p = _payload(tempf=70); p.pop("timestamp_utc")
@@ -890,19 +965,36 @@ def test_wind_rose_survives_non_finite_samples():
     ok = bad + [(225.0, 4.0), (230.0, 6.0), (220.0, 5.0)]
     assert "<svg" in _pdash.svg_wind_rose(ok)               # good samples still render
 
-def test_num_rejects_infinity():
-    assert _pdash._num(float("inf")) is None
-    assert _pdash._num(float("nan")) is None
-    assert _pdash._num("12.5") == 12.5
+def test_finite_is_the_one_float_rule():
+    """app/coerce.py (2.9): the rule the thirty-one private helpers it
+    replaced disagreed on. A bool is never a measurement; a numeric
+    string is its number; NaN and the infinities are absent; absent is
+    not zero. The public dashboard and /metrics read through it, so the
+    non-finite guards those two used to pin for themselves hold here."""
+    assert finite(float("inf")) is None and finite(float("-inf")) is None
+    assert finite(float("nan")) is None
+    assert finite("12.5") == 12.5 and finite(" 7 ") == 7.0 and finite("-0") == 0.0
+    assert finite(3) == 3.0 and isinstance(finite(3), float)
+    assert finite(True) is None and finite(False) is None
+    assert finite(None) is None
+    assert finite("") is None and finite("   ") is None
+    assert finite("nan") is None and finite("inf") is None and finite("-Infinity") is None
+    assert finite("abc") is None and finite("1,5") is None
+    assert finite([1.0]) is None and finite({"v": 1}) is None and finite(object()) is None
+    assert finite(10 ** 400) is None               # OverflowError, not a crash
+    assert _metrics.render_prometheus(
+        [{"mac": "AA:BB:CC:DD:EE:FF", "name": "x", "lastSeen": 0,
+          "lastData": {"tempf": float("inf"), "humidity": "55"}}], 0).count("inf") == 0
 
 
-def test_metrics_num_rejects_non_finite():
-    """metrics.py has its OWN _num; Infinity there emits `inf`, which is not a
-    valid Prometheus sample and breaks the whole scrape."""
-    assert _metrics._num(float("inf")) is None
-    assert _metrics._num(float("-inf")) is None
-    assert _metrics._num(float("nan")) is None
-    assert _metrics._num("29.92") == 29.92
+def test_finite_number_refuses_text_in_a_typed_feed():
+    """The second rule, for a source that speaks typed JSON: a string in a
+    numeric field is corruption there, never a number stored as text."""
+    assert finite_number(12.5) == 12.5 and finite_number(3) == 3.0
+    assert finite_number("12.5") is None and finite_number("") is None
+    assert finite_number(True) is None and finite_number(None) is None
+    assert finite_number(float("nan")) is None and finite_number(float("inf")) is None
+
 
 def test_metrics_render_skips_non_finite_values():
     devices = [{"mac": "AA:BB:CC:DD:EE:FF", "name": "D", "lastSeen": 1000,
@@ -910,6 +1002,7 @@ def test_metrics_render_skips_non_finite_values():
     out = _metrics.render_prometheus(devices, now_ms=2000)
     assert "inf" not in out                      # no invalid sample emitted
     assert "zasder_humidity_percent" in out      # good values still exported
+
 
 def test_public_dashboard_fmt_keeps_units():
     """_fmt output is all the reader sees (no separate unit element), so a
@@ -920,6 +1013,7 @@ def test_public_dashboard_fmt_keeps_units():
     assert _pdash._fmt(29.92, "inHg") == "29.92 inHg"
     assert _pdash._fmt(66.0, "") == "66.00"      # chart axis label stays bare
     assert _pdash._fmt(None, "°F") == "—"
+
 
 
 # ───────────────── _flatten offset-bearing timestamps (R2-25) ─────────────────
@@ -1185,7 +1279,7 @@ def test_wl_build_payload_accepts_both_iss_sensor_types():
 def test_wl_build_payload_adds_yearly_rain_baseline(monkeypatch):
     """A mid-year-installed ISS starts its yearly counter at 0; the configured
     baseline must be ADDED so the stored value is actual YTD rain."""
-    monkeypatch.setattr(_wp.settings, "weatherlink_yearly_rain_baseline_in", 3.0)
+    monkeypatch.setattr(_wp.config.settings, "weatherlink_yearly_rain_baseline_in", 3.0)
     p = _wp.build_payload({}, _wl_current())
     assert p["rain"]["yearly_in"] == 1.02 + 3.0
 

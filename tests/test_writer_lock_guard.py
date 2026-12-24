@@ -21,6 +21,8 @@ import time
 
 import pytest
 
+from tests.conftest import RELOAD_MODULES
+
 H_API = {"Authorization": "Bearer test-api-token"}
 H_INGEST = {"X-Ingest-Token": "test-ingest-token"}
 
@@ -273,10 +275,7 @@ def booted(temp_env, monkeypatch):
     dance), lets the test patch db/insights BEFORE boot, then boots a
     TestClient. Returns (client, main, db, insights)."""
     def _boot(prepare):
-        for mod in ["app.config", "app.maintenance", "app.db", "app.insights",
-                    "app.wu_upload", "app.capture", "app.ingest", 
-                    "app.discovery", "app.alerts", "app.apns", "app.relay",
-                    "app.integrations", "app.main"]:
+        for mod in RELOAD_MODULES:
             if mod in sys.modules:
                 importlib.reload(sys.modules[mod])
         from app import db, insights, main
@@ -358,6 +357,8 @@ def test_every_app_owned_task_is_cancelled_and_awaited_at_shutdown(booted, monke
         from app.config import settings
         monkeypatch.setattr(settings, "insights", True)
     tc, main, db, insights = booted(prepare)
+    from app import readings
+    from app.routers import public as _pub
 
     async def forever():
         await asyncio.sleep(3600)
@@ -372,9 +373,9 @@ def test_every_app_owned_task_is_cancelled_and_awaited_at_shutdown(booted, monke
             started["dash"] = asyncio.create_task(forever())
             started["backup"] = asyncio.create_task(forever())
             started["warm"] = asyncio.create_task(forever())
-            main._PUBLIC_DASH_REFRESH_TASK = started["dash"]
+            _pub._PUBLIC_DASH_REFRESH_TASK = started["dash"]
             main._DB_BACKUP_TASK = started["backup"]
-            main._WARM_TASKS.add(started["warm"])
+            readings._WARM_TASKS.add(started["warm"])
         tc.portal.call(park)
     for name, t in started.items():
         assert t.done() and t.cancelled(), name
@@ -670,6 +671,7 @@ def test_an_evicted_reading_takes_its_failure_count_with_it(client, monkeypatch)
 def test_a_stale_count_spawns_one_recount_per_station(client, monkeypatch):
     import asyncio, time
     import app.main as m
+    from app import readings
     gate = asyncio.Event()
     calls: list[str] = []
 
@@ -680,16 +682,159 @@ def test_a_stale_count_spawns_one_recount_per_station(client, monkeypatch):
 
     async def run():
         monkeypatch.setattr(m.db, "observation_count", slow_count)
-        stale = time.time() - m._OBS_COUNT_TTL_S - 1
-        m._OBS_COUNT_CACHE["A"] = (stale, 7)
-        m._OBS_COUNT_CACHE["B"] = (stale, 8)
-        got = await asyncio.gather(*[m._cached_observation_count("A") for _ in range(25)],
-                                   m._cached_observation_count("B"))
+        stale = time.time() - readings._OBS_COUNT_TTL_S - 1
+        readings._OBS_COUNT_CACHE["A"] = (stale, 7)
+        readings._OBS_COUNT_CACHE["B"] = (stale, 8)
+        got = await asyncio.gather(*[readings._cached_observation_count("A") for _ in range(25)],
+                                   readings._cached_observation_count("B"))
         assert got == [7] * 25 + [8], "stale values served at once"
         await asyncio.sleep(0)
         assert sorted(calls) == ["A", "B"], "exactly one recount per station"
-        assert set(m._OBS_COUNT_TASKS) == {"A", "B"}
+        assert set(readings._OBS_COUNT_TASKS) == {"A", "B"}
         gate.set()
-        await asyncio.gather(*m._OBS_COUNT_TASKS.values())
-        assert m._OBS_COUNT_CACHE["A"][1] == 42 and m._OBS_COUNT_TASKS == {}
+        await asyncio.gather(*readings._OBS_COUNT_TASKS.values())
+        assert readings._OBS_COUNT_CACHE["A"][1] == 42 and readings._OBS_COUNT_TASKS == {}
     asyncio.run(run())
+
+
+def test_a_boot_killed_between_the_lightning_alters_and_the_fill_still_fills(client, monkeypatch):
+    """The ALTERs autocommit. The completion key used to be written much
+    later (after the schema script and the staging sweep), so a boot that
+    died in between left every column present and no key: the next boot
+    saw "columns exist", added nothing, and never filled them from
+    data_json (CodeRabbit, PR #152). The key is durable BEFORE the first
+    ALTER now."""
+    import pytest
+    from app import db, schema
+    from app.config import settings
+    path = settings.database_path
+    stormy = {"dateutc": 1000, "tempf": 88.0, "lightningcount": 23,
+              "lightning_last_1hr": 731, "lightning_distance_mi": 6.2}
+    con = sqlite3.connect(path)
+    con.execute(f"DROP INDEX {db.chart_index_name()}")   # references the cols
+    for col in ("lightningcount", "lightning_last_1hr", "lightning_distance_mi"):
+        con.execute(f"ALTER TABLE observations DROP COLUMN {col}")
+    con.execute("INSERT INTO observations (mac, dateutc_ms, data_json, tempf) "
+                "VALUES (?, ?, ?, ?)", ("AA:11", 1000, json.dumps(stormy), 88.0))
+    con.commit(); con.close()
+
+    async def killed(conn):
+        raise RuntimeError("the machine was stopped here")
+    real = schema._insights.drop_staging
+    monkeypatch.setattr(schema._insights, "drop_staging", killed)
+    with pytest.raises(RuntimeError):
+        asyncio.run(db.init_db())
+    con = sqlite3.connect(path)
+    cols = {r[1] for r in con.execute("PRAGMA table_info(observations)")}
+    key = con.execute("SELECT v FROM server_kv WHERE k=?",
+                      (db.LIGHTNING_BACKFILL_KEY,)).fetchone()
+    con.close()
+    assert "lightningcount" in cols, "the ALTERs had committed when the boot died"
+    assert key is not None, "columns present with no key: the fill is lost"
+
+    monkeypatch.setattr(schema._insights, "drop_staging", real)
+    asyncio.run(db.init_db())
+    con = sqlite3.connect(path)
+    row = con.execute("SELECT lightningcount, lightning_last_1hr, lightning_distance_mi "
+                      "FROM observations WHERE dateutc_ms=1000").fetchone()
+    con.close()
+    assert row == (23, 731, 6.2)
+    assert asyncio.run(db.get_kv(db.LIGHTNING_BACKFILL_KEY)) is None
+
+
+def _boot_killed_after(monkeypatch, sql_part):
+    """Boot, and die right after the statement holding `sql_part` ran: the
+    ALTER has autocommitted and nothing after it happened."""
+    import aiosqlite
+    import pytest
+    from app import db
+    real = aiosqlite.Connection.execute
+
+    def execute(self, sql, *a, **k):
+        if sql_part not in sql:
+            return real(self, sql, *a, **k)
+
+        async def last_one():
+            await real(self, sql, *a, **k)
+            raise RuntimeError("the machine was stopped here")
+        return last_one()
+    with monkeypatch.context() as m:
+        m.setattr(aiosqlite.Connection, "execute", execute)
+        with pytest.raises(RuntimeError, match="stopped here"):
+            asyncio.run(db.init_db())
+
+
+def test_a_boot_killed_after_the_last_alter_still_owes_the_fill(client, monkeypatch):
+    """The lightning rule above, for the other three upgrades that add
+    columns and owe a fill (2.9 pre-release review): the columns were
+    committed one by one and the mark that says "fill them" came later, so
+    a machine stopped in between never filled them."""
+    from app import db, insights
+    from app.config import settings
+    path = settings.database_path
+
+    def sql(*statements):
+        con = sqlite3.connect(path)
+        try:
+            for s in statements:
+                con.execute(s)
+            con.commit()
+        finally:
+            con.close()
+
+    def kv(key):
+        con = sqlite3.connect(path)
+        try:
+            return con.execute("SELECT v FROM server_kv WHERE k=?", (key,)).fetchone()
+        finally:
+            con.close()
+
+    extra = list(db._EXTRA_1_9_COLS)
+    sql(f"DROP INDEX IF EXISTS {db.chart_index_name()}",
+        "DELETE FROM server_kv WHERE k LIKE 'colfill_1_9%'",
+        *[f"ALTER TABLE observations DROP COLUMN {c}" for c in extra])
+    _boot_killed_after(monkeypatch, f"ALTER TABLE observations ADD COLUMN {extra[-1]} ")
+    assert kv(db.COLFILL_PENDING_KEY) is not None and kv("colfill_1_9_cursor") == ("0",)
+
+    late = [c for c, _ in insights.ROLLUP_LATE_COLUMNS]
+    asyncio.run(db.init_db())
+    sql("DELETE FROM server_kv WHERE k='rollups_dirty'",
+        *[f"ALTER TABLE daily_rollups DROP COLUMN {c}" for c in late])
+    _boot_killed_after(monkeypatch, f"ALTER TABLE daily_rollups ADD COLUMN {late[-1]} ")
+    assert kv("rollups_dirty") is not None
+
+    asyncio.run(db.init_db())
+    # The table as 1.9 made it. Not DROP COLUMN: its last columns end in
+    # comments, and older SQLite (CI's) cannot drop those.
+    sql("DELETE FROM server_kv WHERE k='" + db.STORM_CAPTURE_BACKFILL_KEY + "'",
+        "DROP TABLE storm_history",
+        "CREATE TABLE storm_history (id INTEGER PRIMARY KEY AUTOINCREMENT, mac TEXT NOT NULL, "
+        "started_ms INTEGER NOT NULL, ended_ms INTEGER NOT NULL, total_in REAL NOT NULL, "
+        "peak_rate_in_hr REAL, max_gust_mph REAL, min_tempf REAL, max_tempf REAL)")
+    _boot_killed_after(monkeypatch, "ALTER TABLE storm_history ADD COLUMN dew_change_f ")
+    assert kv(db.STORM_CAPTURE_BACKFILL_KEY) is not None
+    asyncio.run(db.init_db())
+    assert kv(db.STORM_CAPTURE_BACKFILL_KEY) is None
+
+
+def test_a_boot_killed_after_the_comfort_table_still_owes_the_rebuild(client, monkeypatch):
+    """The same for the 2.0 comfort table: a table that exists and was
+    never marked reads as filled."""
+    import pytest
+    from app import db, schema
+    from app.config import settings
+    con = sqlite3.connect(settings.database_path)
+    con.execute("DROP TABLE comfort_rollups")
+    con.execute("DELETE FROM server_kv WHERE k='rollups_dirty'")
+    con.execute("INSERT INTO observations (mac, dateutc_ms, data_json) VALUES ('AA:12', 1000, '{}')")
+    con.commit(); con.close()
+
+    async def killed(conn):
+        raise RuntimeError("stopped here")
+    with monkeypatch.context() as m:
+        m.setattr(schema._insights, "drop_staging", killed)
+        with pytest.raises(RuntimeError):
+            asyncio.run(db.init_db())
+    con = sqlite3.connect(settings.database_path)
+    assert con.execute("SELECT 1 FROM server_kv WHERE k='rollups_dirty'").fetchone()
+    con.close()

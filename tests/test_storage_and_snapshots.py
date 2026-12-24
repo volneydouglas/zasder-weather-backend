@@ -28,6 +28,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import RELOAD_MODULES
+
 H = {"Authorization": "Bearer test-api-token"}
 
 
@@ -295,7 +297,11 @@ def test_api_storage_no_cache_measures_then_serves_the_cached_report(
         assert k in body, k
     assert isinstance(body["db_bytes"], int) and body["observations"] is None
     assert "measured_ms" not in body            # nothing measured yet
-    assert M._STORAGE_TASK is not None and M._STORAGE_JOB["state"] == "running"
+    # The job runs on the app's loop while this thread reads: on an empty
+    # database it can already be done (CI, 2026-11-22: 'ready' == 'running').
+    # The response above is what proves the GET did not wait for it.
+    assert M._STORAGE_TASK is not None
+    assert M._STORAGE_JOB["state"] in ("running", "ready")
 
     ready = _wait_for(client, "ready")
     assert ready["partial"] is False and ready["dbstat_mode"] == "aggregate"
@@ -635,10 +641,7 @@ def test_boot_sweep_runs_in_lifespan(temp_env, monkeypatch):
 
     # Same reload dance as the `client` fixture, then hook the sweep
     # AFTER the reload (the fixture's reload would drop an earlier patch).
-    for mod in ["app.config", "app.maintenance", "app.db", "app.insights",
-                "app.wu_upload", "app.capture", "app.ingest", 
-                "app.discovery", "app.alerts", "app.apns", "app.relay",
-                "app.integrations", "app.main"]:
+    for mod in RELOAD_MODULES:
         if mod in importlib.sys.modules:
             importlib.reload(importlib.sys.modules[mod])
     from app import maintenance

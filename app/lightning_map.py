@@ -23,6 +23,7 @@ from __future__ import annotations
 import html as _html
 import math
 from typing import Any
+from .coerce import finite
 
 # The sensor reports in bands; about three miles either side is the best
 # case its datasheet and Tempest's own notes give.
@@ -47,14 +48,6 @@ QUERY_CAP = 5000
 MAX_MERCATOR_LAT = 85.05112878
 
 
-def _num(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 def strikes_in_window(strikes: list[dict[str, Any]], now_ms: int,
                       window_ms: int = WINDOW_MS) -> list[dict[str, Any]]:
     """Distinct strikes inside the window, newest first, each with its age.
@@ -62,7 +55,7 @@ def strikes_in_window(strikes: list[dict[str, Any]], now_ms: int,
     reading until the next one, so readings collapse to strikes here."""
     seen: dict[int, float] = {}
     for s in strikes:
-        ms, d = s.get("ms"), _num(s.get("distance_mi"))
+        ms, d = s.get("ms"), finite(s.get("distance_mi"))
         if not isinstance(ms, (int, float)) or isinstance(ms, bool) or d is None or d < 0:
             continue
         ms = int(ms)
@@ -268,7 +261,7 @@ def _legend(strikes: list[dict[str, Any]]) -> str:
 
 
 def _count(v: Any) -> int | None:
-    f = _num(v)
+    f = finite(v)
     return int(f) if f is not None and f >= 0 and not isinstance(v, bool) else None
 
 
@@ -370,7 +363,7 @@ def chip(obs: dict[str, Any]) -> str | None:
     if n <= 0:
         value, color = "Clear", "var(--ink-70)"
     else:
-        d = _num(obs.get("lightning_distance_mi"))
+        d = finite(obs.get("lightning_distance_mi"))
         value = f"{n}/hr" + (f" · {d:.0f} mi" if d is not None else "")
         color = "#ffb020" if d is None or d >= 6 else "#ff5a5f"
     return (f'<div class="cc-chip"><span class="cc-k">Lightning</span>'

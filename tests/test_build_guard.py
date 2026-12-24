@@ -34,7 +34,7 @@ def test_raises_when_relay_is_missing(monkeypatch):
     """The failure that matters: flagged as the relay host, but stripped."""
     monkeypatch.setenv("REQUIRE_RELAY", "1")
     monkeypatch.setattr(build_guard, "_FULL_BUILD_MODULES",
-                        ("app.relay", "app.stripped_away"))
+                        ("app.private", "app.stripped_away"))
     with pytest.raises(RuntimeError) as e:
         build_guard.assert_build_variant()
     msg = str(e.value)

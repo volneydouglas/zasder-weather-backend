@@ -322,8 +322,8 @@ def test_a_restore_starts_the_pollers_the_restored_file_configures(client, temp_
     asyncio.run(integrations.clear("awn"))
     manager = client.app.state.integration_manager
     assert "awn" not in manager._pollers
-    from app import main as _main
-    _main._RECORDS_CACHE["stale"] = (0.0, {})
+    from app import readings
+    readings._RECORDS_CACHE["stale"] = (0.0, {})
     asyncio.run(restore._validate_and_swap(upload, live))
     st = restore.status()
     assert st["state"] == "done" and "warning" not in st, st
@@ -331,7 +331,7 @@ def test_a_restore_starts_the_pollers_the_restored_file_configures(client, temp_
     poller = manager._pollers.get("awn")
     assert isinstance(poller, _FakePoller) and poller.started
     assert poller.client.args[:2] == ("review-app-key", "review-api-key")
-    assert "stale" not in _main._RECORDS_CACHE, "process caches drop with the file"
+    assert "stale" not in readings._RECORDS_CACHE, "process caches drop with the file"
 
 
 def test_a_restore_stops_and_replaces_pollers_to_match_the_file(client, temp_env, monkeypatch):

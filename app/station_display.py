@@ -18,15 +18,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import almanac, db
+from . import almanac, db, readings
+from .coerce import finite
 
 
 def _settings():
@@ -41,7 +41,7 @@ log = logging.getLogger("station_display")
 
 BUCKET_MS = 600_000                 # 10-minute chart points
 WINDOW_MS = 24 * 3_600_000
-TTL_S = 20.0                        # one build serves every viewer for 20 s
+TTL_S = 5.0                         # one build serves every viewer for 5 s
 FORECAST_TTL_S = 1800.0
 FORECAST_RETRY_S = 300.0           # after a failed fetch, wait this long to try again
 ALERTS_TTL_S = 300.0
@@ -50,7 +50,8 @@ SERIES_FIELDS = ("tempf", "feelsLike", "windspeedmph", "windgustmph",
                  "baromrelin")
 CURRENT_FIELDS = ("tempf", "feelsLike", "dewPoint", "humidity",
                   "windspeedmph", "windgustmph", "winddir", "baromrelin",
-                  "hourlyrainin", "dailyrainin", "uv", "solarradiation",
+                  "hourlyrainin", "dailyrainin", "weeklyrainin",
+                  "monthlyrainin", "yearlyrainin", "uv", "solarradiation",
                   "lightning_distance_mi", "lightning_last_3hr",
                   "lightning_last_1hr")
 INDOOR_FIELDS = ("tempinf", "humidityin")
@@ -58,6 +59,8 @@ AIR_FIELDS = ("pm25", "pm10", "co2")
 
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _FORECAST: dict[tuple[float, float], tuple[float, list[dict[str, Any]]]] = {}
+# The place's own time zone, as its last forecast named it.
+_FORECAST_ZONE: dict[tuple[float, float], tzinfo] = {}
 _ALERTS: dict[tuple[float, float], tuple[float, list[dict[str, Any]]]] = {}
 _LOCK: asyncio.Lock | None = None
 
@@ -66,17 +69,9 @@ def _reset_for_tests() -> None:
     global _LOCK
     _CACHE.clear()
     _FORECAST.clear()
+    _FORECAST_ZONE.clear()
     _ALERTS.clear()
     _LOCK = None
-
-
-def _num(v: Any) -> float | None:
-    """Finite float or None: NaN and infinity never reach the page."""
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 def _tz() -> Any:
@@ -89,7 +84,7 @@ def _tz() -> Any:
 def _coords(device: dict[str, Any]) -> tuple[float, float] | None:
     info = device.get("info") or {}
     c = (info.get("coords") or {}).get("coords") or {}
-    lat, lon = _num(c.get("lat")), _num(c.get("lon"))
+    lat, lon = finite(c.get("lat")), finite(c.get("lon"))
     if lat is None or lon is None or not (-90 <= lat <= 90) or not (-180 <= lon <= 180):
         return None
     return lat, lon
@@ -100,7 +95,7 @@ def place_coords(devices: list[dict[str, Any]]) -> tuple[float, float] | None:
     operator's forecast location when set, else the first station with
     coordinates."""
     cfg = _settings()
-    lat, lon = _num(cfg.forecast_lat), _num(cfg.forecast_lon)
+    lat, lon = finite(cfg.forecast_lat), finite(cfg.forecast_lon)
     if lat is not None and lon is not None:
         return lat, lon
     for d in devices:
@@ -127,9 +122,9 @@ def downsample(rows: list[dict[str, Any]], start_ms: int,
         if i >= n:
             continue
         for f in SERIES_FIELDS:
-            v = _num(r.get(f + "_max")) if f == "windgustmph" else None
+            v = finite(r.get(f + "_max")) if f == "windgustmph" else None
             if v is None:
-                v = _num(r.get(f))
+                v = finite(r.get(f))
             if v is not None:
                 sums[f][i].append(v)
     times = [start_ms + i * BUCKET_MS + BUCKET_MS // 2 for i in range(n)]
@@ -159,7 +154,7 @@ def rain_by_hour(rows: list[dict[str, Any]], start_ms: int,
     per_hour: list[list[tuple[int, float]]] = [[] for _ in range(n)]
     key = None
     for k in ("dailyrainin", "yearlyrainin"):
-        if any(_num(r.get(k)) is not None for r in rows):
+        if any(finite(r.get(k)) is not None for r in rows):
             key = k
             break
     if key is None:
@@ -169,7 +164,7 @@ def rain_by_hour(rows: list[dict[str, Any]], start_ms: int,
     prev: float | None = None
     prev_day = None
     for r in ordered:
-        v = _num(r.get(key))
+        v = finite(r.get(key))
         if v is None:
             continue
         t = int(r["dateutc"])
@@ -193,9 +188,9 @@ def day_extremes(rows: list[dict[str, Any]], since_ms: int
         t = r.get("dateutc")
         if not isinstance(t, (int, float)) or t < since_ms:
             continue
-        mx = _num(r.get("tempf_max"))
-        mn = _num(r.get("tempf_min"))
-        v = _num(r.get("tempf"))
+        mx = finite(r.get("tempf_max"))
+        mn = finite(r.get("tempf_min"))
+        v = finite(r.get("tempf"))
         mx = mx if mx is not None else v
         mn = mn if mn is not None else v
         if mx is not None and (hi is None or mx > hi[1]):
@@ -217,32 +212,46 @@ def pressure_trend(times: list[int], press: list[float | None]) -> float | None:
     return round(v_end - earlier[-1], 3)
 
 
-async def _fill_rain(mac: str, obs: dict[str, Any]) -> None:
-    """A gauge that posts only a running counter (an SDR or LilyGO station)
-    has no day or hour total on its reading, so the display's Rain today
-    tile and headline went missing for it. Read them from the rain ledger
-    the way /current does (main._fill_rain_periods), only for a station
-    that has a gauge at all: no counter, no rain, never a zero."""
-    if not any(obs.get(k) is not None for k in
-               ("yearlyrainin", "monthlyrainin", "dailyrainin")):
-        return
-    if obs.get("dailyrainin") is not None and obs.get("hourlyrainin") is not None:
-        return
-    try:
-        r = await db.rain_rollups(mac, _settings().timezone)
-    except Exception as e:
-        log.warning("rain_rollups failed for %s: %s", mac, e)
-        return
-    for k, src in (("dailyrainin", "daily_in"), ("hourlyrainin", "hourly_in")):
-        if obs.get(k) is None and r.get(src) is not None:
-            obs[k] = r[src]
+ROSE_SECTORS = 16
+ROSE_SPEED_EDGES = (5.0, 10.0, 15.0, 20.0)   # mph: <5, 5-10, 10-15, 15-20, 20+
+ROSE_CALM_MPH = 0.5
+
+
+def wind_rose(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Where the wind came from over the window: a count of readings for
+    each of 16 compass sectors (sector 0 centred on north, clockwise) and
+    five speed bands, with the calm readings counted apart, because a vane
+    keeps its last direction in still air and would otherwise draw a
+    favourite petal nobody felt. None for a station with no vane, or
+    with fewer than three paired readings: no rose rather than a wrong one."""
+    sec = 360.0 / ROSE_SECTORS
+    counts = [[0] * (len(ROSE_SPEED_EDGES) + 1) for _ in range(ROSE_SECTORS)]
+    calm = paired = 0
+    for r in rows:
+        d, s = finite(r.get("winddir")), finite(r.get("windspeedmph"))
+        if d is None or s is None or s < 0:
+            continue
+        paired += 1
+        if s < ROSE_CALM_MPH:
+            calm += 1
+            continue
+        band = sum(1 for edge in ROSE_SPEED_EDGES if s >= edge)
+        counts[int(((d % 360.0 + sec / 2) % 360.0) // sec)][band] += 1
+    if paired < 3:
+        return None
+    return {"sectors": counts, "calm": calm, "n": paired,
+            "edges": list(ROSE_SPEED_EDGES)}
 
 
 async def station_block(dev: dict[str, Any], sid: str, *, public: bool,
                         now_ms: int, tz: Any) -> dict[str, Any] | None:
     mac = dev["mac"]
     cur = dict(await db.latest_observation(mac) or {})
-    await _fill_rain(mac, cur)
+    # The day, hour, week, month and year a source does not post come from
+    # the rain ledger through the SAME fill /current uses, so the display
+    # never disagrees with the app, and a counter-only gauge's lifetime
+    # counter is served as the year's rise, not as the year (2.9).
+    await readings.fill_rain_periods(mac, cur)
     start = now_ms - WINDOW_MS
     rows = await db.history(mac, start, now_ms, limit=5000)
     times, series = downsample(rows, start, now_ms)
@@ -250,8 +259,8 @@ async def station_block(dev: dict[str, Any], sid: str, *, public: bool,
                    .timestamp() * 1000)
     hi, lo = day_extremes(rows, midnight)
     fields = CURRENT_FIELDS + (() if public else INDOOR_FIELDS)
-    current = {f: _num(cur.get(f)) for f in fields}
-    current["dateutc"] = _num(cur.get("dateutc"))
+    current = {f: finite(cur.get(f)) for f in fields}
+    current["dateutc"] = finite(cur.get("dateutc"))
     gusts = [v for v in series["windgustmph"] if v is not None]
     return {
         "id": sid,
@@ -263,11 +272,25 @@ async def station_block(dev: dict[str, Any], sid: str, *, public: bool,
         "hi": hi,
         "lo": lo,
         "gust24": max(gusts) if gusts else None,
+        "rose": wind_rose(rows),
         "press3h": pressure_trend(times, series["baromrelin"]),
     }
 
 
 # ── place: forecast, sun, warnings ────────────────────────────────────
+
+def _place_zone(body: dict[str, Any]) -> tzinfo | None:
+    """The zone a forecast answer was made for. By name, so a strip kept
+    through a clock change still knows its own midnight (CodeRabbit, PR
+    #180); by the offset it had then when this machine lacks the name."""
+    try:
+        return ZoneInfo(str(body.get("timezone") or ""))
+    except (KeyError, ValueError, OSError):
+        offset = finite(body.get("utc_offset_seconds"))
+        if offset is None or abs(offset) >= 86400:
+            return None
+        return timezone(timedelta(seconds=offset))
+
 
 async def _fetch_forecast(lat: float, lon: float) -> list[dict[str, Any]] | None:
     params = {
@@ -286,6 +309,9 @@ async def _fetch_forecast(lat: float, lon: float) -> list[dict[str, Any]] | None
     except (httpx.HTTPError, ValueError):
         log.info("display forecast fetch failed")
         return None
+    zone = _place_zone(body)
+    if zone is not None:
+        _FORECAST_ZONE[(lat, lon)] = zone
     d = body.get("daily") or {}
     days = d.get("time") or []
     out = []
@@ -294,14 +320,14 @@ async def _fetch_forecast(lat: float, lon: float) -> list[dict[str, Any]] | None
             vals = d.get(k) or []
             return vals[i] if i < len(vals) else None
         code = pick("weather_code")
-        pop = _num(pick("precipitation_probability_max"))
+        pop = finite(pick("precipitation_probability_max"))
         out.append({"day": str(day),
-                    "code": int(code) if _num(code) is not None else None,
-                    "hi": _num(pick("temperature_2m_max")),
-                    "lo": _num(pick("temperature_2m_min")),
+                    "code": int(code) if finite(code) is not None else None,
+                    "hi": finite(pick("temperature_2m_max")),
+                    "lo": finite(pick("temperature_2m_min")),
                     "pop": round(pop) if pop is not None else None})
     now_code = (body.get("current") or {}).get("weather_code")
-    if out and _num(now_code) is not None:
+    if out and finite(now_code) is not None:
         out[0]["now_code"] = int(now_code)
     return out
 
@@ -311,6 +337,17 @@ async def _fetch_alerts(lat: float, lon: float) -> list[dict[str, Any]] | None:
     alert monitor makes). Its own name so the test suite can stub it."""
     from . import nws_watch
     return await nws_watch._fetch_active(lat, lon)
+
+
+def _from_today(key: tuple[float, float], days: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The strip from the place's current date on. The screens draw its
+    first day as "Today", and a strip kept past midnight, or through an
+    outage, still began with yesterday."""
+    zone = _FORECAST_ZONE.get(key)
+    if zone is None:
+        return days
+    today = datetime.fromtimestamp(time.time(), zone).date().isoformat()
+    return [d for d in days if str(d.get("day") or today) >= today]
 
 
 async def forecast(coords: tuple[float, float] | None) -> list[dict[str, Any]]:
@@ -324,7 +361,7 @@ async def forecast(coords: tuple[float, float] | None) -> list[dict[str, Any]]:
         # up within minutes, not half an hour.
         ttl = FORECAST_TTL_S if hit[1] else FORECAST_RETRY_S
         if time.time() - hit[0] < ttl:
-            return hit[1]
+            return _from_today(key, hit[1])
     got = await _fetch_forecast(*key)
     if got is None:
         # Remember the failure so an outage costs one 15 s timeout per
@@ -335,11 +372,11 @@ async def forecast(coords: tuple[float, float] | None) -> list[dict[str, Any]]:
         # under the payload lock (CodeRabbit, PR #146).
         if hit and hit[1]:
             _FORECAST[key] = (time.time() - FORECAST_TTL_S + FORECAST_RETRY_S, hit[1])
-            return hit[1]
+            return _from_today(key, hit[1])
         _FORECAST[key] = (time.time(), [])
         return []
     _FORECAST[key] = (time.time(), got)
-    return got
+    return _from_today(key, got)
 
 
 async def active_alerts(coords: tuple[float, float] | None, *, public: bool,
@@ -443,7 +480,7 @@ async def build(weather: list[tuple[str, dict[str, Any]]],
     air_block = None
     if air is not None:
         a = await db.latest_observation(air["mac"]) or {}
-        vals = {f: _num(a.get(f)) for f in AIR_FIELDS}
+        vals = {f: finite(a.get(f)) for f in AIR_FIELDS}
         if any(v is not None for v in vals.values()):
             air_block = {"name": air.get("name") or "Air", **vals}
     return {
@@ -463,7 +500,7 @@ async def build(weather: list[tuple[str, dict[str, Any]]],
 
 
 async def cached(key: str, make) -> dict[str, Any]:
-    """One build per TTL for every viewer: a wall display polls every 30 s
+    """One build per TTL for every viewer: a wall display polls every 10 s
     and a public one may have many."""
     global _LOCK
     if _LOCK is None:                    # no await between test and assign

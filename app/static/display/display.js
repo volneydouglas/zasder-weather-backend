@@ -4,7 +4,7 @@
    requests are to this server. */
 (function () {
   "use strict";
-  var REFRESH_MS = 30000;
+  var REFRESH_MS = 10000;
   var TOKEN_KEY = "zasder.display.token";
   var $ = function (id) { return document.getElementById(id); };
   var D = null, sel = 0, lastSig = {}, rotateTimer = null, refreshTimer = null;
@@ -258,11 +258,21 @@
       ["Temperature", has(c.tempf) ? r0(c.tempf) + "°" : "—", spark(t, s.tempf, { color: "#FF9E33", overlay: s.feelsLike, ocolor: "#FF6B5F", fixed: 0 }), "var(--temp)"],
       ["Wind & gust", has(c.windspeedmph) ? f1(c.windspeedmph) + " mph" : "—", spark(t, s.windspeedmph, { color: "#39C9D6", overlay: s.windgustmph, ocolor: "#9BE7EE", fixed: 0 }), "var(--wind)"],
       ["Pressure", f2(c.baromrelin), spark(t, s.baromrelin, { color: "#B39DFF", fixed: 2 }), "var(--press)"],
-      ["Rain by hour", has(c.dailyrainin) ? f2(c.dailyrainin) + " in" : "—", anyRain ? spark(ht, rh, { color: "#5AA0FF", bars: true, fixed: 2 }) : '<div class="none">No rain gauge</div>', "var(--rain)"]
+      ["Rain by hour", has(c.dailyrainin) ? f2(c.dailyrainin) + " in" : "—", anyRain ? spark(ht, rh, { color: "#5AA0FF", bars: true, fixed: 2 }) : '<div class="none">No rain gauge</div>', "var(--rain)", rainTotals(c)]
     ];
     $("charts").innerHTML = list.map(function (x) {
-      return '<div class="panel chart"><div class="head"><span class="lbl">' + x[0] + ' · 24 h</span><span class="now" style="color:' + x[3] + '">' + x[1] + "</span></div>" + x[2] + '<div class="axis"><span>24h ago</span><span>12h</span><span>now</span></div></div>';
+      return '<div class="panel chart"><div class="head"><span class="lbl">' + x[0] + ' · 24 h</span><span class="now" style="color:' + x[3] + '">' + x[1] + "</span></div>" + (x[4] || "") + x[2] + '<div class="axis"><span>24h ago</span><span>12h</span><span>now</span></div></div>';
     }).join("");
+  }
+
+  // Week, month and year under the rain chart's head (2.9). Absent is not
+  // zero: a period the server could not total is left out, and a station
+  // with none of them gets no row at all.
+  function rainTotals(c) {
+    var parts = [["Week", c.weeklyrainin], ["Month", c.monthlyrainin], ["Year", c.yearlyrainin]]
+      .filter(function (p) { return has(p[1]); })
+      .map(function (p) { return "<span>" + p[0] + " <b>" + f2(p[1]) + "</b></span>"; });
+    return parts.length ? '<div class="tot">' + parts.join("") + "<span>in</span></div>" : "";
   }
 
   // ── forecast strip ───────────────────────────────────────────────────
@@ -365,24 +375,40 @@
   }
 
   // ── data ─────────────────────────────────────────────────────────────
+  // Requests start every REFRESH_MS whether or not the last one answered,
+  // so a slow answer can land after a newer one. Each request is numbered
+  // and an answer older than the one on screen is ignored (CodeRabbit,
+  // PR #177: at 10 s a 12 s answer would have put old readings back).
+  var loadSeq = 0, shownSeq = 0;
   function load() {
+    var seq = ++loadSeq;
     var url = token ? "/api/display" : "/display/data";
     var opts = { cache: "no-store", headers: {} };
     if (token) opts.headers.Authorization = "Bearer " + token;
     fetch(url, opts).then(function (r) {
+      // Checked here too, before any status message: a late 404 from
+      // before the public pages were turned on must not cover live
+      // readings (CodeRabbit, PR #177). Checked again after parsing,
+      // since bodies can finish out of order.
+      if (seq < shownSeq) return null;
       if (r.status === 401 || r.status === 403) {
+        // This answer is on screen now: an older 200 still on its way must
+        // not draw readings over it (CodeRabbit, PR #177).
+        shownSeq = seq;
         forgetToken(); token = ""; stopRefresh();
         message("This display link no longer works", "It was revoked or mistyped. Open Settings in the Zasder Weather app, choose Station display link, and open the new link on this screen.");
         return null;
       }
       if (r.status === 404 && !token) {
+        shownSeq = seq;
         message("Nothing to show yet", "This server's public pages are off. Open Settings in the Zasder Weather app, choose Station display link, and open that link on this screen.");
         return null;
       }
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
     }).then(function (data) {
-      if (!data) return;
+      if (!data || seq < shownSeq) return;
+      shownSeq = seq;
       if (data.can_write) {
         // An owner key on a wall display is a key anyone in the room can
         // read. Refuse it and forget it; a view-only link does the job.
@@ -404,7 +430,9 @@
       forecast(); banner(); render(); clearMessage();
       if (first) restartRotate();
     }).catch(function () {
-      if (!D) message("Can't reach the weather server", "Retrying every 30 seconds. Check this screen's network connection.");
+      // An old request failing after a newer one answered is not an outage.
+      if (seq < shownSeq) return;
+      if (!D) message("Can't reach the weather server", "Retrying every 10 seconds. Check this screen's network connection.");
       else { $("dot").classList.add("dead"); $("ago").textContent = "reconnecting"; }
     });
   }

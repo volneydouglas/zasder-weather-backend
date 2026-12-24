@@ -506,10 +506,7 @@ def _comfort_params(mac: str, year: int, month: int, hour: int,
 
 
 def _tz() -> ZoneInfo:
-    try:
-        return ZoneInfo(settings.timezone)
-    except Exception:
-        return ZoneInfo("UTC")
+    return settings.tz
 
 
 def rollup_params(row: dict[str, Any], tz: ZoneInfo) -> dict[str, Any] | None:
@@ -1388,3 +1385,12 @@ async def assemble(mac: str, today: date | None = None) -> dict[str, Any]:
         # ignore the extra key).
         "calendar_lo": [[d[0], d[1]] for d in days if d[1] is not None],
     }
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _REBUILD_LOCK, _PROGRESS
+    _REBUILD_LOCK = None
+    _PROGRESS = None

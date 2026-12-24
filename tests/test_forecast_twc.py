@@ -319,3 +319,239 @@ def test_a_narrative_past_the_last_known_day_carries_no_date():
                                           "2026-08-13", "2026-08-13"]
     assert [e["name"] for e in out["narrative"][4:]] == ["Fri", "Fri night"]
     assert all("date" not in e for e in out["narrative"][4:])
+
+
+# ── the cache (2.9): a PWS key allows ~1,500 calls a day ──────────────────
+# Doren's key came back "401 API key is throttled" on 2026-12-15: every app
+# refresh (about every 70 s per device) went straight to TWC.
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _fresh_twc_cache():
+    # The tests below call fetch() without the client fixture, whose
+    # temp_env is what resets module state.
+    from app import forecast_twc
+    forecast_twc._reset_for_tests()
+    yield
+    forecast_twc._reset_for_tests()
+
+def _counting_upstream(monkeypatch, fail=None):
+    from app import forecast_twc
+    calls = []
+    async def upstream(lat, lon, key):
+        calls.append((lat, lon))
+        if fail is not None and fail():
+            raise PermissionError("401")
+        return forecast_twc.transform(TWC_FIXTURE)
+    monkeypatch.setattr(forecast_twc, "_fetch_upstream", upstream)
+    return calls
+
+
+def test_one_upstream_call_serves_every_refresh_inside_the_window(monkeypatch):
+    import asyncio
+    from app import forecast_twc
+    calls = _counting_upstream(monkeypatch)
+    for _ in range(5):
+        body = asyncio.run(forecast_twc.fetch(40.31778, -79.697545, "k" * 32))
+        assert body["source"] == "twc"
+    # Another device a few metres away shares the answer.
+    asyncio.run(forecast_twc.fetch(40.3181, -79.6979, "k" * 32))
+    assert len(calls) == 1
+
+
+def test_callers_get_their_own_copy(monkeypatch):
+    import asyncio
+    from app import forecast_twc
+    _counting_upstream(monkeypatch)
+    first = asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    first["daily"]["time"].clear()
+    again = asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    assert len(again["daily"]["time"]) == 2
+
+
+def test_the_cache_expires_and_asks_again(monkeypatch):
+    import asyncio
+    from app import forecast_twc
+    calls = _counting_upstream(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(forecast_twc, "_now", lambda: now[0])
+    asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    now[0] += forecast_twc.FRESH_S - 1
+    asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    assert len(calls) == 1
+    now[0] += 2
+    asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    assert len(calls) == 2
+
+
+def test_a_failed_key_rests_before_it_is_asked_again(monkeypatch):
+    import asyncio
+    import pytest
+    from app import forecast_twc
+    failing = [True]
+    calls = _counting_upstream(monkeypatch, fail=lambda: failing[0])
+    now = [1000.0]
+    monkeypatch.setattr(forecast_twc, "_now", lambda: now[0])
+    with pytest.raises(PermissionError):
+        asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    for _ in range(3):
+        now[0] += 60
+        with pytest.raises(forecast_twc.CoolingDown):
+            asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    assert len(calls) == 1
+    failing[0] = False
+    now[0] += forecast_twc.COOLDOWN_S
+    assert asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))["source"] == "twc"
+    assert len(calls) == 2
+
+
+def test_a_new_key_is_not_held_back_by_the_old_ones_rest(monkeypatch):
+    import asyncio
+    import pytest
+    from app import forecast_twc
+    calls = _counting_upstream(monkeypatch, fail=lambda: len(calls) == 1)
+    with pytest.raises(PermissionError):
+        asyncio.run(forecast_twc.fetch(40.3, -79.7, "a" * 32))
+    assert asyncio.run(forecast_twc.fetch(40.3, -79.7, "b" * 32))["source"] == "twc"
+    assert len(calls) == 2
+
+
+def test_a_resting_key_still_falls_back_marked(client, om_stub, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "wu_api_key", "k" * 32)
+    calls = _counting_upstream(monkeypatch, fail=lambda: True)
+    for _ in range(3):
+        body = client.get("/api/forecast?lat=33.3&lon=-111.9&source=twc",
+                          headers=_H).json()
+        assert body["source"] == "open-meteo"
+        assert body["fallback_from"] == "twc"
+        assert body["fallback_reason"] == "failed"
+    assert len(calls) == 1
+
+
+def test_overlapping_misses_share_one_upstream_call(monkeypatch):
+    """Two refreshes landing together wait for one answer (CodeRabbit, PR #178)."""
+    import asyncio
+    from app import forecast_twc
+    calls = []
+    async def slow(lat, lon, key):
+        calls.append(1)
+        await asyncio.sleep(0.05)
+        return forecast_twc.transform(TWC_FIXTURE)
+    monkeypatch.setattr(forecast_twc, "_fetch_upstream", slow)
+    async def both():
+        return await asyncio.gather(*(forecast_twc.fetch(40.3, -79.7, "k" * 32)
+                                      for _ in range(4)))
+    bodies = asyncio.run(both())
+    assert [b["source"] for b in bodies] == ["twc"] * 4
+    assert len(calls) == 1
+
+
+def test_the_tables_stay_bounded(monkeypatch):
+    from app import forecast_twc
+    import asyncio
+    _counting_upstream(monkeypatch)
+    for i in range(forecast_twc.MAX_SLOTS * 2):
+        asyncio.run(forecast_twc.fetch(10 + i / 10, -79.7, "k" * 32))
+    assert len(forecast_twc._CACHE) <= forecast_twc.MAX_SLOTS
+    assert len(forecast_twc._LOCKS) <= forecast_twc.MAX_SLOTS + 1
+
+
+def test_expired_entries_are_dropped(monkeypatch):
+    import asyncio
+    from app import forecast_twc
+    _counting_upstream(monkeypatch)
+    now = [1000.0]
+    monkeypatch.setattr(forecast_twc, "_now", lambda: now[0])
+    asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    now[0] += forecast_twc.FRESH_S + 1
+    asyncio.run(forecast_twc.fetch(41.3, -79.7, "k" * 32))
+    assert list(forecast_twc._CACHE) == [(41.3, -79.7, forecast_twc._key_id("k" * 32))]
+
+
+def test_a_failure_is_logged_once_when_the_rest_starts(monkeypatch, caplog):
+    import asyncio
+    import logging
+    import pytest
+    from app import forecast_twc
+    _counting_upstream(monkeypatch, fail=lambda: True)
+    caplog.set_level(logging.WARNING, logger="zasder.forecast_twc")
+    for _ in range(3):
+        with pytest.raises((PermissionError, forecast_twc.CoolingDown)):
+            asyncio.run(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+    warned = [r for r in caplog.records if "TWC forecast failed" in r.getMessage()]
+    assert len(warned) == 1
+    assert "k" * 32 not in warned[0].getMessage()
+
+
+def test_a_late_success_does_not_lift_a_newer_rest(monkeypatch):
+    """Place A is in flight when place B fails on the same key; A's success
+    must not clear B's rest (CodeRabbit, PR #178). Events, not sleeps, order
+    the steps."""
+    import asyncio
+    import pytest
+    from app import forecast_twc
+    calls = []
+    async def go():
+        a_in, a_go = asyncio.Event(), asyncio.Event()
+        async def upstream(lat, lon, key):
+            calls.append(lat)
+            if lat == 1.0:                   # A: held until B has failed
+                a_in.set()
+                await a_go.wait()
+                return forecast_twc.transform(TWC_FIXTURE)
+            raise PermissionError("401")     # B: fails at once
+        monkeypatch.setattr(forecast_twc, "_fetch_upstream", upstream)
+        a = asyncio.create_task(forecast_twc.fetch(1.0, 1.0, "k" * 32))
+        await a_in.wait()
+        with pytest.raises(PermissionError):
+            await forecast_twc.fetch(2.0, 2.0, "k" * 32)
+        a_go.set()
+        assert (await a)["source"] == "twc"
+        with pytest.raises(forecast_twc.CoolingDown):
+            await forecast_twc.fetch(3.0, 3.0, "k" * 32)
+    asyncio.run(go())
+    assert calls == [1.0, 2.0]
+
+
+def test_a_waiter_keeps_its_lock_when_the_holder_is_cancelled(monkeypatch):
+    """The holder is cancelled mid-request; the woken waiter and a newcomer
+    must still share one call (CodeRabbit, PR #178). Events hold the holder
+    in its request until the cancel, so no timing can finish it first."""
+    import asyncio
+    from app import forecast_twc
+    calls = []
+    slot = (40.3, -79.7, forecast_twc._key_id("k" * 32))
+    async def go():
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def upstream(lat, lon, key):
+            calls.append(1)
+            entered.set()
+            await release.wait()
+            # Stay in flight for a few turns (scheduling, not wall time), so
+            # a caller on a second lock would really overlap this one.
+            for _ in range(5):
+                await asyncio.sleep(0)
+            return forecast_twc.transform(TWC_FIXTURE)
+        monkeypatch.setattr(forecast_twc, "_fetch_upstream", upstream)
+        holder = asyncio.create_task(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+        await entered.wait()                 # the holder is in its request
+        waiter = asyncio.create_task(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+        while forecast_twc._USERS.get(slot, 0) < 2:
+            await asyncio.sleep(0)           # the waiter is queued on the lock
+        holder.cancel()
+        # One turn: the holder unwinds and releases, which schedules the
+        # waiter's wake-up AFTER this task, so the prune below lands in the
+        # gap before the waiter resumes.
+        await asyncio.sleep(0)
+        assert holder.cancelled()
+        forecast_twc._prune(forecast_twc._now())
+        newcomer = asyncio.create_task(forecast_twc.fetch(40.3, -79.7, "k" * 32))
+        release.set()
+        bodies = await asyncio.gather(waiter, newcomer)
+        assert [b["source"] for b in bodies] == ["twc", "twc"]
+    asyncio.run(go())
+    # the cancelled holder's call + ONE shared by the waiter and the newcomer
+    assert len(calls) == 2

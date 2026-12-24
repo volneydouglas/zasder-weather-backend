@@ -27,6 +27,7 @@ Sources, per function:
 from __future__ import annotations
 
 import math
+from .coerce import finite
 
 __all__ = [
     "wet_bulb_f", "dew_point_f", "frost_point_f", "delta_t_c",
@@ -34,14 +35,6 @@ __all__ = [
     "heating_degree_days", "cooling_degree_days",
     "pressure_tendency_code", "zambretti",
 ]
-
-
-def _f(v) -> float | None:
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _f2c(f: float) -> float:
@@ -58,7 +51,7 @@ def dew_point_f(temp_f, humidity) -> float | None:
     """Magnus dew point. Matches the ingest-time computation's family;
     kept here so the derived module is self-contained for callers that
     only hold T/RH."""
-    t, rh = _f(temp_f), _f(humidity)
+    t, rh = finite(temp_f), finite(humidity)
     if t is None or rh is None or not (0 < rh <= 100):
         return None
     tc = _f2c(t)
@@ -78,7 +71,7 @@ def frost_point_f(temp_f, humidity) -> float | None:
     td_f = dew_point_f(temp_f, humidity)
     if td_f is None or td_f >= 32.0:
         return None
-    t, rh = _f(temp_f), _f(humidity)
+    t, rh = finite(temp_f), finite(humidity)
     tc = _f2c(t)
     # Actual vapor pressure from the water-phase Buck form at T:
     e = 6.1121 * math.exp(17.502 * tc / (240.97 + tc)) * (rh / 100.0)
@@ -93,7 +86,7 @@ def frost_point_f(temp_f, humidity) -> float | None:
 def wet_bulb_f(temp_f, humidity) -> float | None:
     """Stull (2011) psychrometric wet bulb. Validity window enforced —
     outside it the closed form degrades and None beats a wrong number."""
-    t, rh = _f(temp_f), _f(humidity)
+    t, rh = finite(temp_f), finite(humidity)
     if t is None or rh is None:
         return None
     tc = _f2c(t)
@@ -117,7 +110,7 @@ def delta_t_c(temp_f, humidity) -> float | None:
     """Spray-conditions ΔT = Tdry − Twet, in °C — the guidance bands
     (2–8 ideal, avoid >10) are defined in °C even in US ag literature;
     a °F display must convert the BANDS, not this value's unit."""
-    t = _f(temp_f)
+    t = finite(temp_f)
     tw_f = wet_bulb_f(temp_f, humidity)
     if t is None or tw_f is None:
         return None
@@ -130,7 +123,7 @@ def fosberg_fwi(temp_f, humidity, wind_mph) -> float | None:
     """Fosberg Fire Weather Index. Piecewise equilibrium moisture m from
     T °F / RH %, damping η, then FFWI = η·√(1+U²)/0.3002 with U in mph.
     ~100 ≈ 30 mph wind over bone-dry fuels."""
-    t, rh, u = _f(temp_f), _f(humidity), _f(wind_mph)
+    t, rh, u = finite(temp_f), finite(humidity), finite(wind_mph)
     if t is None or rh is None or u is None or rh < 0 or u < 0:
         return None
     if rh < 10:
@@ -149,7 +142,7 @@ def fosberg_fwi(temp_f, humidity, wind_mph) -> float | None:
 def chandler_burning_index(temp_f, humidity) -> float | None:
     """CBI, T in °C per the source formula. Bands: <50 low, 50–75
     moderate, 75–90 high, 90–97.5 very high, >97.5 extreme."""
-    t, rh = _f(temp_f), _f(humidity)
+    t, rh = finite(temp_f), finite(humidity)
     if t is None or rh is None or rh < 0:
         return None
     tc = _f2c(t)
@@ -166,7 +159,7 @@ def density_altitude_ft(temp_f, dew_point_f_val, station_pressure_inhg
     (Rankine), DA = 145366·[1 − (17.326·P/Tv)^0.235]. STATION pressure
     (baromabsin), never sea-level-corrected — feeding SLP here is the
     classic wrong-answer path."""
-    t, td, p = _f(temp_f), _f(dew_point_f_val), _f(station_pressure_inhg)
+    t, td, p = finite(temp_f), finite(dew_point_f_val), finite(station_pressure_inhg)
     if t is None or td is None or p is None or p <= 0:
         return None
     tdc = _f2c(td)
@@ -185,14 +178,14 @@ def density_altitude_ft(temp_f, dew_point_f_val, station_pressure_inhg
 def heating_degree_days(tmax_f, tmin_f, base_f: float = 65.0) -> float | None:
     """NWS min/max-mean convention (matches utility bills and climate
     reports; NOT the integrated 24 h mean)."""
-    hi, lo = _f(tmax_f), _f(tmin_f)
+    hi, lo = finite(tmax_f), finite(tmin_f)
     if hi is None or lo is None or hi < lo:
         return None
     return max(0.0, base_f - (hi + lo) / 2.0)
 
 
 def cooling_degree_days(tmax_f, tmin_f, base_f: float = 65.0) -> float | None:
-    hi, lo = _f(tmax_f), _f(tmin_f)
+    hi, lo = finite(tmax_f), finite(tmin_f)
     if hi is None or lo is None or hi < lo:
         return None
     return max(0.0, (hi + lo) / 2.0 - base_f)
@@ -207,7 +200,7 @@ def pressure_tendency_code(delta_3h_inhg) -> tuple[int, str] | None:
     """WMO code-0200 simplified to the net change: 2 rising, 4 steady,
     7 falling. (The full 0–8 characteristic needs the curve's shape;
     the net-change triple is what a tile can honestly claim.)"""
-    d = _f(delta_3h_inhg)
+    d = finite(delta_3h_inhg)
     if d is None:
         return None
     if d > _TENDENCY_STEADY_INHG:
@@ -269,7 +262,7 @@ _ZAMBRETTI_TEXT = {
 
 def vapour_pressure_deficit_kpa(temp_f, humidity) -> float | None:
     """How thirsty the air is, in kPa. Zero means saturated."""
-    t, rh = _f(temp_f), _f(humidity)
+    t, rh = finite(temp_f), finite(humidity)
     if t is None or rh is None or not (0 <= rh <= 100):
         return None
     tc = _f2c(t)
@@ -282,7 +275,7 @@ def humidex(temp_f, humidity) -> float | None:
     """Environment Canada's humidex. An INDEX on the Celsius scale, not
     a temperature: 40 is "great discomfort", not 40 degrees of
     anything."""
-    t, rh = _f(temp_f), _f(humidity)
+    t, rh = finite(temp_f), finite(humidity)
     if t is None or rh is None or not (0 <= rh <= 100):
         return None
     dew = dew_point_f(t, rh)
@@ -303,7 +296,7 @@ def apparent_temperature_f(temp_f, humidity, wind_mph) -> float | None:
     This one is continuous, and it reads BELOW the air temperature in a
     breeze, which is the honest answer on a dry windy day.
     """
-    t, rh, wind = _f(temp_f), _f(humidity), _f(wind_mph)
+    t, rh, wind = finite(temp_f), finite(humidity), finite(wind_mph)
     if t is None or rh is None or not (0 <= rh <= 100):
         return None
     wind = 0.0 if wind is None or wind < 0 else wind
@@ -319,7 +312,7 @@ def cloud_base_ft(temp_f, dew_point_f_val) -> float | None:
     The 1000 ft per 4.4 °F spread rule. It describes fair weather cumulus
     and nothing else, so anywhere it is shown has to say so.
     """
-    t, dew = _f(temp_f), _f(dew_point_f_val)
+    t, dew = finite(temp_f), finite(dew_point_f_val)
     if t is None or dew is None:
         return None
     spread = t - dew
@@ -359,7 +352,7 @@ SUNSHINE_FLOOR_WM2 = 120.0
 
 def is_sunshine(solar_wm2, clear_sky_wm2) -> bool | None:
     """Whether this instant counts as sunshine."""
-    s, clear = _f(solar_wm2), _f(clear_sky_wm2)
+    s, clear = finite(solar_wm2), finite(clear_sky_wm2)
     if s is None or clear is None or clear <= 0:
         return None
     return s >= max(SUNSHINE_FLOOR_WM2, clear * SUNSHINE_FRACTION)
@@ -385,7 +378,7 @@ def aqi_pm25(pm25) -> tuple[int, str] | None:
     every consumer monitor shows and is not what the EPA publishes, so
     whatever displays it has to be honest about the window.
     """
-    v = _f(pm25)
+    v = finite(pm25)
     if v is None or v < 0:
         return None
     v = math.floor(v * 10) / 10          # EPA truncates to 0.1 µg/m³
@@ -403,7 +396,7 @@ def chill_hours_utah(temp_f) -> float | None:
     is the whole reason fruit growers use it: a warm winter afternoon
     genuinely undoes chill the night before accumulated.
     """
-    t = _f(temp_f)
+    t = finite(temp_f)
     if t is None:
         return None
     if t <= 34.0:
@@ -433,8 +426,8 @@ def evapotranspiration_in(temp_f, humidity, wind_mph, solar_wm2,
     albedo 0.23). Soil heat flux is taken as zero, which is the FAO's
     own daytime simplification and is close enough at an hour.
     """
-    t, rh = _f(temp_f), _f(humidity)
-    wind, solar, press = _f(wind_mph), _f(solar_wm2), _f(pressure_inhg)
+    t, rh = finite(temp_f), finite(humidity)
+    wind, solar, press = finite(wind_mph), finite(solar_wm2), finite(pressure_inhg)
     if None in (t, rh, wind, solar, press) or not (0 <= rh <= 100):
         return None
     if hours <= 0:
@@ -490,13 +483,13 @@ def evapotranspiration_over(rows) -> tuple[float, float] | None:
         previous_ms = ts
         if gap_h <= 0 or gap_h > ET_MAX_STEP_H:
             continue
-        solar = _f(row.get("solarradiation"))
+        solar = finite(row.get("solarradiation"))
         if solar is None:
             continue
         et = evapotranspiration_in(
-            _f(row.get("tempf")), _f(row.get("humidity")),
-            _f(row.get("windspeedmph")), solar,
-            _f(row.get("baromabsin")) or _f(row.get("baromrelin")),
+            finite(row.get("tempf")), finite(row.get("humidity")),
+            finite(row.get("windspeedmph")), solar,
+            finite(row.get("baromabsin")) or finite(row.get("baromrelin")),
             hours=gap_h)
         if et is not None:
             total += et
@@ -569,7 +562,7 @@ def zambretti(slp_hpa, trend: str) -> str | None:
     optional wind-direction nudge is deliberately omitted — an honest
     "what your barometer thinks" from pressure alone, to be scored
     against reality by the forecast verification work."""
-    p = _f(slp_hpa)
+    p = finite(slp_hpa)
     if p is None or trend not in ("rising", "steady", "falling"):
         return None
     if trend == "falling":

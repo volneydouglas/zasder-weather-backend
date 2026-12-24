@@ -6,7 +6,7 @@ The self-check in app/updates.py compares this against the latest GitHub
 release so operators see an "update available" banner. See CHANGELOG.md.
 """
 
-__version__ = "2.8.2"
+__version__ = "2.9.0"
 
 # What a client may rely on, served on GET /api/version (2.7). A feature a
 # third-party client might want to detect adds a string here in the
@@ -16,4 +16,4 @@ __version__ = "2.8.2"
 # list, so it cannot fingerprint one install the way a setting would.
 #   stable-api  the stable endpoints and fields documented in API.md
 #               are served and kept (tests/test_stable_api.py)
-CAPABILITIES: tuple[str, ...] = ("stable-api",)
+CAPABILITIES: tuple[str, ...] = ("stable-api", "diagnostics")

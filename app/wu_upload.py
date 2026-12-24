@@ -33,7 +33,6 @@ import logging
 import time
 from datetime import datetime, timezone
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -165,10 +164,7 @@ async def _current_state(mac: str, flat: dict[str, Any]) -> dict[str, Any]:
     reconstructed is left out: absent, never wrong."""
     out = dict(flat)
     post_ms = int(flat["dateutc"])
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = settings.tz
     day_start_ms = int(datetime.fromtimestamp(post_ms / 1000, tz=tz).replace(
         hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000)
     try:
@@ -272,3 +268,12 @@ def schedule(mac: str, flat: dict[str, Any]) -> None:
         task.add_done_callback(_TASKS.discard)
     except Exception:  # pragma: no cover
         log.debug("could not schedule WU upload for %s", mac, exc_info=True)
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    _last_attempt.clear()
+    _stats.clear()
+    _TASKS.clear()

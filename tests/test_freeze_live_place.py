@@ -453,7 +453,7 @@ def _new_york(monkeypatch):
     from app import config
     from app import live_state as ls
     monkeypatch.setattr(config.settings, "timezone", "America/New_York")
-    monkeypatch.setattr(ls.settings, "timezone", "America/New_York")
+    monkeypatch.setattr(ls.config.settings, "timezone", "America/New_York")
 
 
 def _run_doren_night(monkeypatch, *, evening, valid, twc, om, actual, source):

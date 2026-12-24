@@ -754,3 +754,21 @@ async def current_rows() -> int:
     async with db.connect() as conn:
         cur = await conn.execute("SELECT COUNT(*) FROM observations")
         return int((await cur.fetchone())[0])
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _CHALLENGE, _TASK, SWAPS
+    # A restore left "swapping" by one test must not make the next test's
+    # restore refuse; a challenge minted by one test must not satisfy the
+    # next test's upload; app.relay appends its post-swap hook at import
+    # and the `client` fixture reloads it per test, so the list would grow
+    # by one duplicate hook every test without this clear.
+    JOB.clear()
+    JOB["state"] = "idle"
+    _TASK = None
+    _CHALLENGE = None
+    POST_SWAP_HOOKS.clear()
+    SWAPS = 0

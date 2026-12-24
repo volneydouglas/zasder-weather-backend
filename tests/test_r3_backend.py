@@ -5,7 +5,6 @@ Each test names the finding it pins and fails against the pre-fix code.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 

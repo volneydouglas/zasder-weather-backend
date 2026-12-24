@@ -56,6 +56,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
+from .coerce import finite
 
 log = logging.getLogger("zasder.stories")
 
@@ -910,7 +911,7 @@ def _vs_normal(normals: tuple[str, dict[str, dict[str, float]]] | None,
     if normals is None or reading is None or side not in ("high", "low"):
         return None
     entry = normals[1].get(f"{on.month:02d}-{on.day:02d}")
-    base = _num((entry or {}).get(side))
+    base = finite((entry or {}).get(side))
     if base is None:
         return None
     delta = reading - base
@@ -936,22 +937,6 @@ def _join(items: Sequence[str]) -> str:
     if len(items) == 1:
         return items[0]
     return f"{', '.join(items[:-1])} and {items[-1]}"
-
-
-def _num(v: Any) -> float | None:
-    """A rollup column as a finite float, or None.
-
-    `insert_observations` stores poller values uncoerced and SQLite keeps
-    text in a REAL column, so a garbled reading can surface here as a
-    string; NaN/inf pass isinstance and would poison every comparison this
-    module makes. Both are absent, and absent is not zero."""
-    if isinstance(v, bool) or v is None:
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 # ───────────────────────── producers ─────────────────────────
@@ -1126,7 +1111,7 @@ async def how_hot_is_hot(ctx: StoryContext) -> list[Story]:
     # for this location; otherwise the sentence and the footnote are both
     # absent, and the card reads exactly as it did before.
     footnote: str | None = None
-    if hottest and _num(hottest[1]) is not None:
+    if hottest and finite(hottest[1]) is not None:
         try:
             hot_day: date | None = date.fromisoformat(str(hottest[0]))
         except (TypeError, ValueError):
@@ -1216,7 +1201,7 @@ async def how_cold_is_cold(ctx: StoryContext) -> list[Story]:
     # year with no `coldest` never measured a low, so every count below
     # would be 0 for want of a sensor rather than for want of cold.
     coldest = yr.get("coldest")
-    if not coldest or _num(coldest[1]) is None:
+    if not coldest or finite(coldest[1]) is None:
         return []
 
     tiers = [float(t) for t in (payload.get("cold_tiers")
@@ -1465,7 +1450,7 @@ def _monthly_normals(rows: Sequence[dict[str, Any]]) -> tuple[dict[int, float],
             month = int(str(r["day"])[5:7])
         except (ValueError, KeyError):
             continue
-        hi, lo = _num(r.get("tempf_max")), _num(r.get("tempf_min"))
+        hi, lo = finite(r.get("tempf_max")), finite(r.get("tempf_min"))
         if hi is not None:
             his.setdefault(month, []).append(hi)
         if lo is not None:
@@ -1498,8 +1483,8 @@ async def _storm_peak_rates(ctx: StoryContext) -> dict[str, float]:
     tz = _ins._tz()
     out: dict[str, float] = {}
     for s in await ctx.storms():
-        rate = _num(s.get("peak_rate_in_hr"))
-        started = _num(s.get("started_ms"))
+        rate = finite(s.get("peak_rate_in_hr"))
+        started = finite(s.get("started_ms"))
         if rate is None or started is None or rate <= 0:
             continue
         day = (datetime.fromtimestamp(started / 1000, tz=_tzu.utc)
@@ -1535,7 +1520,7 @@ def _measure_days(rows: Sequence[dict[str, Any]],
             on = date.fromisoformat(day)
         except ValueError:
             continue
-        hi, lo = _num(r.get("tempf_max")), _num(r.get("tempf_min"))
+        hi, lo = finite(r.get("tempf_max")), finite(r.get("tempf_min"))
         values: dict[str, float] = {}
 
         # Anomaly takes the LARGER of the two departures, so "the coldest
@@ -1556,7 +1541,7 @@ def _measure_days(rows: Sequence[dict[str, Any]],
 
         if hi is not None and lo is not None:
             values["swing"] = hi - lo
-        gust = _num(r.get("windgustmph_max"))
+        gust = finite(r.get("windgustmph_max"))
         if gust is not None:
             values["gust"] = gust
         rain = _day_rain_in(r)
@@ -1564,7 +1549,7 @@ def _measure_days(rows: Sequence[dict[str, Any]],
             values["rain"] = rain
         if day in rates:
             values["rate"] = rates[day]
-        p_lo, p_hi = _num(r.get("baromrelin_min")), _num(r.get("baromrelin_max"))
+        p_lo, p_hi = finite(r.get("baromrelin_min")), finite(r.get("baromrelin_max"))
         if p_lo is not None and p_hi is not None:
             # The rollups keep the day's extremes, not the order they
             # arrived in, so this is the day's pressure RANGE — how far the
@@ -1941,7 +1926,7 @@ async def biggest_swing(ctx: StoryContext) -> list[Story]:
     # (date, high, low, swing) for every day that measured both ends.
     measured: list[tuple[date, float, float, float]] = []
     for row in days:
-        hi, lo = _num(row.get("tempf_max")), _num(row.get("tempf_min"))
+        hi, lo = finite(row.get("tempf_max")), finite(row.get("tempf_min"))
         if hi is None or lo is None or hi < lo:
             continue
         try:
@@ -2726,7 +2711,7 @@ def _month_air(rows: Sequence[dict[str, Any]]) -> dict[tuple[int, int], _MonthAi
         key = (on.year, on.month)
         air = out.setdefault(key, _MonthAir(year=on.year, month=on.month))
         air.days.append(r)
-        dew = _num(r.get("dew_point_max"))
+        dew = finite(r.get("dew_point_max"))
         if dew is not None:
             air.dew.append((day, dew))
         # Rain provenance is inherited from ingest, exactly as Wildest Day
@@ -2758,7 +2743,7 @@ def _month_point(row: dict[str, Any], u: Units) -> dict[str, Any]:
     the SAME stable strings the `dew_point_bands` viz uses, so one palette
     serves both cards and neither template decides where a band begins.
     """
-    dew = _num(row.get("dew_point_max"))
+    dew = finite(row.get("dew_point_max"))
     rain = _day_rain_in(row)
     day = str(row.get("day"))
     return {"key": day, "day": day,
@@ -3161,7 +3146,7 @@ def _station_elevation_ft() -> float | None:
     not absence, and passes through.
     """
     from .config import settings
-    v = _num(settings.station_elevation_ft)
+    v = finite(settings.station_elevation_ft)
     if v is None or v == 0.0:
         return None
     return v if ELEVATION_MIN_FT <= v <= ELEVATION_MAX_FT else None
@@ -3188,7 +3173,7 @@ def _obs_local_day(obs: dict[str, Any]) -> date | None:
     """
     from datetime import datetime, timezone as _tzu
     from . import insights as _ins
-    ms = _num(obs.get("dateutc"))
+    ms = finite(obs.get("dateutc"))
     if ms is None:
         return None
     try:
@@ -3228,20 +3213,20 @@ async def air_flight(ctx: StoryContext) -> list[Story]:
     if seen_on is None or seen_on != ctx.today:
         return []
 
-    temp_f = _num(obs.get("tempf"))
-    humidity = _num(obs.get("humidity"))
+    temp_f = finite(obs.get("tempf"))
+    humidity = finite(obs.get("humidity"))
     # The stored dew point when the source computed one, the Magnus form
     # otherwise — the same order `/api/devices/{mac}/derived` uses, so the
     # Science screen and this card can never quote two different dew points
     # for one observation.
-    dew_f = _num(obs.get("dewPoint"))
+    dew_f = finite(obs.get("dewPoint"))
     if dew_f is None:
         dew_f = derived.dew_point_f(temp_f, humidity)
     # STATION pressure. `baromrelin` is sea-level-corrected and is NOT a
     # substitute: the chain would return a confident number that is wrong by
     # roughly the station's own elevation, which is precisely the error this
     # card is about.
-    press_inhg = _num(obs.get("baromabsin"))
+    press_inhg = finite(obs.get("baromabsin"))
     if temp_f is None or dew_f is None or press_inhg is None:
         return []
 
@@ -3362,8 +3347,8 @@ async def air_flight(ctx: StoryContext) -> list[Story]:
         supporting.append(Stat("moisture_share",
                                "feet of it that the humidity alone is worth",
                                round(moisture_ft), UNIT_FT))
-    wind = _num(obs.get("windspeedmph"))
-    gust = _num(obs.get("windgustmph"))
+    wind = finite(obs.get("windspeedmph"))
+    gust = finite(obs.get("windgustmph"))
     if wind is not None:
         # Wind is NOT an input to the density chain and the label says so —
         # it is here because it is the other thing the air is doing at that
@@ -3625,8 +3610,8 @@ async def how_hard_did_the_ac_work(ctx: StoryContext) -> list[Story]:
     # (date, hdd, cdd) per measured day, using the SHARED definition.
     scored: list[tuple[date, float, float]] = []
     for row in days:
-        hdd_cdd = degree_days(_num(row.get("tempf_min")),
-                              _num(row.get("tempf_max")))
+        hdd_cdd = degree_days(finite(row.get("tempf_min")),
+                              finite(row.get("tempf_max")))
         if hdd_cdd is None:            # one end missing: absent, not zero
             continue
         try:
@@ -3870,8 +3855,8 @@ async def fire_weather(ctx: StoryContext) -> list[Story]:
     if seen_on is None or seen_on != ctx.today:
         return []
 
-    temp_f = _num(obs.get("tempf"))
-    humidity = _num(obs.get("humidity"))
+    temp_f = finite(obs.get("tempf"))
+    humidity = finite(obs.get("humidity"))
     cbi = derived.chandler_burning_index(temp_f, humidity)
     if cbi is None or temp_f is None or humidity is None:
         return []
@@ -3881,8 +3866,8 @@ async def fire_weather(ctx: StoryContext) -> list[Story]:
     # Absent wind is absent, never calm. `windspeedmph` missing means no
     # anemometer reported, and feeding 0 into Fosberg would return a
     # reassuring number the station never measured.
-    wind_mph = _num(obs.get("windspeedmph"))
-    gust_mph = _num(obs.get("windgustmph"))
+    wind_mph = finite(obs.get("windspeedmph"))
+    gust_mph = finite(obs.get("windgustmph"))
     ffwi = derived.fosberg_fwi(temp_f, humidity, wind_mph)
 
     band = _cbi_band(cbi)
@@ -4087,8 +4072,8 @@ async def barometer_says(ctx: StoryContext) -> list[Story]:
         Stat("tendency_code", "WMO pressure tendency code", code, UNIT_INDEX),
     ]
     if modern:
-        hi, lo = _num(modern.get("tmax_f")), _num(modern.get("tmin_f"))
-        pop = _num(modern.get("pop"))
+        hi, lo = finite(modern.get("tmax_f")), finite(modern.get("tmin_f"))
+        pop = finite(modern.get("pop"))
         if hi is not None:
             supporting.append(Stat("forecast_high", "forecast high today",
                                    round(u.temp(hi), 1), u.temp_token, 1))
@@ -4107,8 +4092,8 @@ async def barometer_says(ctx: StoryContext) -> list[Story]:
                f"\u201c{says}\u201d")
     if modern:
         bits = []
-        m_hi, m_lo = _num(modern.get("tmax_f")), _num(modern.get("tmin_f"))
-        m_pop = _num(modern.get("pop"))
+        m_hi, m_lo = finite(modern.get("tmax_f")), finite(modern.get("tmin_f"))
+        m_pop = finite(modern.get("pop"))
         if m_hi is not None and m_lo is not None:
             bits.append(f"{u.temp_deg(m_hi)} over {u.temp_deg(m_lo)}")
         if m_pop is not None:
@@ -4301,8 +4286,8 @@ async def barometer_scorecard(ctx: StoryContext) -> list[Story]:
 def _forecast_verdict(u: Units, modern: dict[str, Any]) -> str:
     """The modern forecast as one phrase, written HERE so the card places
     it and never composes it."""
-    hi, lo = _num(modern.get("tmax_f")), _num(modern.get("tmin_f"))
-    pop = _num(modern.get("pop"))
+    hi, lo = finite(modern.get("tmax_f")), finite(modern.get("tmin_f"))
+    pop = finite(modern.get("pop"))
     bits = []
     if hi is not None and lo is not None:
         bits.append(f"{u.temp_deg(hi)} over {u.temp_deg(lo)}")
@@ -4406,8 +4391,8 @@ async def forecast_vs_backyard(ctx: StoryContext) -> list[Story]:
             continue
         if d >= ctx.today:
             continue
-        f_hi, f_lo = _num(fc.get("tmax_f")), _num(fc.get("tmin_f"))
-        a_hi, a_lo = _num(row.get("tempf_max")), _num(row.get("tempf_min"))
+        f_hi, f_lo = finite(fc.get("tmax_f")), finite(fc.get("tmin_f"))
+        a_hi, a_lo = finite(row.get("tempf_max")), finite(row.get("tempf_min"))
         if None in (f_hi, f_lo, a_hi, a_lo):
             continue
         matched[d] = (f_hi, f_lo, a_hi, a_lo)
@@ -4438,7 +4423,7 @@ async def forecast_vs_backyard(ctx: StoryContext) -> list[Story]:
     # Rain calls, on the days both sides said something about rain.
     hits = false_alarms = misses = quiet = 0
     for d in days:
-        pop = _num(calls[d.isoformat()].get("pop"))
+        pop = finite(calls[d.isoformat()].get("pop"))
         rain = _day_rain_in(by_day[d.isoformat()])
         if pop is None or rain is None:
             continue
@@ -4990,10 +4975,10 @@ def _station_coords(ctx: StoryContext) -> tuple[float, float] | None:
     """
     info = (ctx.device or {}).get("info") or {}
     coords = (info.get("coords") or {}).get("coords") or {}
-    lat, lon = _num(coords.get("lat")), _num(coords.get("lon"))
+    lat, lon = finite(coords.get("lat")), finite(coords.get("lon"))
     if lat is None or lon is None:
         from .config import settings
-        lat, lon = _num(settings.forecast_lat), _num(settings.forecast_lon)
+        lat, lon = finite(settings.forecast_lat), finite(settings.forecast_lon)
     if lat is None or lon is None:
         return None
     if abs(lat) > LAT_MAX or abs(lon) > LON_MAX:
@@ -6102,7 +6087,7 @@ def _warmest_month(rows: Sequence[dict[str, Any]]) -> int | None:
             day = date.fromisoformat(str(r.get("day") or ""))
         except ValueError:
             continue
-        hi = _num(r.get("tempf_max"))
+        hi = finite(r.get("tempf_max"))
         if hi is None:
             continue
         total, count = totals.get(day.month, (0.0, 0))
@@ -6127,7 +6112,7 @@ def _seasons(rows: Sequence[dict[str, Any]], split_month: int,
             day = date.fromisoformat(str(r.get("day") or ""))
         except ValueError:
             continue
-        lo = _num(r.get("tempf_min"))
+        lo = finite(r.get("tempf_min"))
         if lo is None:
             continue
         lows.setdefault(day.year, {})[day] = lo
@@ -6606,9 +6591,9 @@ def _storm_candidates(storms: Sequence[dict[str, Any]]) -> list[_BrokenHeat]:
     """
     out: list[_BrokenHeat] = []
     for s in storms:
-        pre, post = _num(s.get("pre_tempf")), _num(s.get("post_tempf"))
-        drop = _num(s.get("temp_drop_f"))
-        started, ended = _num(s.get("started_ms")), _num(s.get("ended_ms"))
+        pre, post = finite(s.get("pre_tempf")), finite(s.get("post_tempf"))
+        drop = finite(s.get("temp_drop_f"))
+        started, ended = finite(s.get("started_ms")), finite(s.get("ended_ms"))
         if (pre is None or post is None or drop is None
                 or started is None or ended is None):
             continue
@@ -6620,13 +6605,13 @@ def _storm_candidates(storms: Sequence[dict[str, Any]]) -> list[_BrokenHeat]:
         if drop <= 0:
             continue
         values: dict[str, float] = {"drop": drop}
-        total = _num(s.get("total_in"))
+        total = finite(s.get("total_in"))
         if total is not None and total > 0:
             values["rain"] = total
-        gust = _num(s.get("max_gust_mph"))
+        gust = finite(s.get("max_gust_mph"))
         if gust is not None:
             values["gust"] = gust
-        pressure = _num(s.get("pressure_change_inhg"))
+        pressure = finite(s.get("pressure_change_inhg"))
         if pressure is not None:
             # How far the barometer MOVED. The captured value is signed
             # (a storm usually pushes it up) and the sign is copy, not
@@ -6716,7 +6701,7 @@ async def storm_broke_the_heat(ctx: StoryContext) -> list[Story]:
     minutes = max(0, round((best.ended_ms - best.started_ms) / 60_000))
 
     # ── the heat claim, checked ─────────────────────────────────────────
-    highs = [v for v in (_num(r.get("tempf_max")) for r in rows)
+    highs = [v for v in (finite(r.get("tempf_max")) for r in rows)
              if v is not None]
     heat_share = (_rank_share(highs, best.pre)
                   if len(highs) >= MIN_DIM_POOL else None)
@@ -6761,7 +6746,7 @@ async def storm_broke_the_heat(ctx: StoryContext) -> list[Story]:
     if "gust" in best.values:
         tail.append(f"a {u.wind_value(best.values['gust']):.0f} "
                     f"{u.wind_token} gust")
-    signed_pressure = _num(best.row.get("pressure_change_inhg"))
+    signed_pressure = finite(best.row.get("pressure_change_inhg"))
     if signed_pressure is not None and abs(signed_pressure) > 0:
         way = "rise" if signed_pressure > 0 else "fall"
         tail.append(f"a {u.pressure_amount(abs(signed_pressure))} "
@@ -6793,7 +6778,7 @@ async def storm_broke_the_heat(ctx: StoryContext) -> list[Story]:
             "rain", "rain the storm dropped",
             round(u.rain_value(best.values["rain"]), u.rain_precision),
             u.rain_token, u.rain_precision))
-    rate = _num(best.row.get("peak_rate_in_hr"))
+    rate = finite(best.row.get("peak_rate_in_hr"))
     if rate is not None and rate > 0:
         supporting.append(Stat(
             "peak_rate", "hardest it rained",
@@ -6810,7 +6795,7 @@ async def storm_broke_the_heat(ctx: StoryContext) -> list[Story]:
             round(u.pressure_value(abs(signed_pressure)),
                   u.pressure_precision),
             u.pressure_token, u.pressure_precision))
-    dew = _num(best.row.get("dew_change_f"))
+    dew = finite(best.row.get("dew_change_f"))
     if dew is not None:
         # A CHANGE in dew point, so the scale conversion — the same trap
         # the drop itself carries, on a stat nobody would check twice.
@@ -7440,11 +7425,11 @@ _RECORD_METRICS: tuple[_RecordMetric, ...] = (
 
 def _record_reading(metric: _RecordMetric, row: dict[str, Any]) -> float | None:
     if metric.key == "high":
-        return _num(row.get("tempf_max"))
+        return finite(row.get("tempf_max"))
     if metric.key == "low":
-        return _num(row.get("tempf_min"))
+        return finite(row.get("tempf_min"))
     if metric.key == "gust":
-        return _num(row.get("windgustmph_max"))
+        return finite(row.get("windgustmph_max"))
     return _day_rain_in(row)
 
 
@@ -7752,7 +7737,7 @@ async def _closest_strike(ctx: StoryContext, since: date
             (ctx.mac, start_ms))).fetchone()
     if not row:
         return None
-    dist, ms = _num(row["lightning_distance_mi"]), _num(row["dateutc_ms"])
+    dist, ms = finite(row["lightning_distance_mi"]), finite(row["dateutc_ms"])
     if dist is None or ms is None or dist < 0:
         return None
     when = _dt.fromtimestamp(ms / 1000, tz=_tzu.utc).astimezone(tz).date()
@@ -7782,7 +7767,7 @@ async def lightning_season(ctx: StoryContext) -> list[Story]:
     for r in rows:
         try:
             days.append((date.fromisoformat(str(r["day"])),
-                         _num(r.get("lightning_max"))))
+                         finite(r.get("lightning_max"))))
         except (TypeError, ValueError):
             continue
     if not any(peak is not None and peak > 0 for _, peak in days):

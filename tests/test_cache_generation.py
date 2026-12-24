@@ -79,10 +79,11 @@ def _main():
 def test_an_observation_count_in_flight_is_not_cached_after_the_delete(client, monkeypatch):
     from app import db
     main = _main()
+    from app import readings
     n = _race(client, monkeypatch, db, "observation_count",
-              lambda: main._cached_observation_count(MAC), main)
+              lambda: readings._cached_observation_count(MAC), main)
     assert n == 2, "the producer still answers its own caller"
-    assert MAC not in main._OBS_COUNT_CACHE
+    assert MAC not in readings._OBS_COUNT_CACHE
 
 
 def test_a_stale_recount_task_is_not_cached_after_the_delete(client, monkeypatch):
@@ -90,19 +91,20 @@ def test_a_stale_recount_task_is_not_cached_after_the_delete(client, monkeypatch
     runs; that task is a producer too."""
     from app import db
     main = _main()
+    from app import readings
     _post(client, 5)
-    main._OBS_COUNT_CACHE[MAC] = (time.time() - main._OBS_COUNT_TTL_S - 1, 99)
+    readings._OBS_COUNT_CACHE[MAC] = (time.time() - readings._OBS_COUNT_TTL_S - 1, 99)
 
     async def go():
         reached, release = _park(monkeypatch, db, "observation_count")
-        served = await main._cached_observation_count(MAC)     # spawns the recount
+        served = await readings._cached_observation_count(MAC)     # spawns the recount
         await reached.wait()
         await main.delete_device(MAC)
         release.set()
-        await asyncio.gather(*main._OBS_COUNT_TASKS.values())
+        await asyncio.gather(*readings._OBS_COUNT_TASKS.values())
         return served
     assert asyncio.run(go()) == 99, "the stale value is what the warm path serves"
-    assert MAC not in main._OBS_COUNT_CACHE
+    assert MAC not in readings._OBS_COUNT_CACHE
 
 
 def test_an_arrival_strip_in_flight_is_not_cached_after_the_delete(client, monkeypatch):
@@ -123,11 +125,11 @@ def test_sensor_checks_in_flight_are_not_cached_after_the_delete(client, monkeyp
 
 
 def test_records_in_flight_are_not_cached_after_the_delete(client, monkeypatch):
-    from app import db
+    from app import db, readings
     main = _main()
     _race(client, monkeypatch, db, "records",
-          lambda: main._warm_records(MAC), main)
-    assert MAC not in main._RECORDS_CACHE
+          lambda: readings._warm_records(MAC), main)
+    assert MAC not in readings._RECORDS_CACHE
 
 
 def test_rain_rollups_in_flight_are_not_cached_after_the_delete(client, monkeypatch):
@@ -165,24 +167,24 @@ def test_a_rain_memo_in_flight_is_not_cached_after_the_delete(client, monkeypatc
 def test_the_same_producers_do_cache_when_nothing_was_deleted(client, monkeypatch):
     """The guard is a comparison, not a constant: with no delete in the
     gap every store lands."""
-    from app import db
+    from app import db, readings
     main = _main()
     _post(client, 5)
     _post(client, 2)
     now_ms = int(time.time() * 1000)
 
     async def go():
-        await main._cached_observation_count(MAC)
+        await readings._cached_observation_count(MAC)
         await main._arrival_day(MAC, [], now_ms)
         await main.get_sensor_health(MAC, days=30)
-        await main._warm_records(MAC)
+        await readings._warm_records(MAC)
         await db._rollups_from_daily(MAC, ZoneInfo("UTC"))
         await db._cached_rain_lookup((MAC, 1), True, _four)
     asyncio.run(go())
-    assert main._OBS_COUNT_CACHE[MAC][1] == 2
+    assert readings._OBS_COUNT_CACHE[MAC][1] == 2
     assert MAC in main._ARRIVAL_CACHE
     assert [k for k in main._SENSOR_HEALTH_CACHE if k[0] == MAC]
-    assert MAC in main._RECORDS_CACHE
+    assert MAC in readings._RECORDS_CACHE
     assert [k for k in db._DAILY_ROLLUP_CACHE if k[0] == MAC]
     assert (MAC, 1) in db._YEAR_PRIOR_CACHE
 

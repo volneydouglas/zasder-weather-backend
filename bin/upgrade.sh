@@ -48,7 +48,11 @@ if [ -n "$REQUEST" ]; then
     err "Can't read the update request at $REQUEST."
     exit 1
   fi
-  line="$(head -c 64 "$REQUEST" | head -n 1 | tr -d '\r')"
+  # No pipe after head: with pipefail, a reader that stops at the first line
+  # can end the script with 141 and not a word (seen once in CI, 2.9).
+  line="$(head -c 64 "$REQUEST")"
+  line="${line%%$'\n'*}"
+  line="${line//$'\r'/}"
   if ! printf '%s\n' "$line" | grep -Eq '^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$'; then
     err "The update request at $REQUEST doesn't hold a release tag like v2.5.0."
     err "Not upgrading."

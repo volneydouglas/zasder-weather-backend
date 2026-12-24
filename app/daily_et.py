@@ -53,7 +53,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from . import db
@@ -196,22 +196,13 @@ def current(mac: str, since: int) -> bool:
 
 
 def _tz():
-    from zoneinfo import ZoneInfo
     from .config import settings
-    try:
-        return ZoneInfo(settings.timezone)
-    except Exception:
-        return timezone.utc
+    return settings.tz
 
 
 def tz_name() -> str:
     from .config import settings
-    try:
-        from zoneinfo import ZoneInfo
-        ZoneInfo(settings.timezone)
-        return settings.timezone
-    except Exception:
-        return "UTC"
+    return settings.timezone
 
 
 def local_today(now_ms: int | None = None) -> date:
@@ -657,3 +648,17 @@ def csv_text(body: dict[str, Any]) -> str:
         w.writerow([d["day"], cell(d["et_in"], 3), cell(d["method"]),
                     cell(d["rain_in"], 2), cell(d["balance_in"], 3)])
     return buf.getvalue()
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _SEQ
+    _ATTEMPTED.clear()
+    _FILL_TASKS.clear()
+    # R27-03's invalidation generations: an invalidation a test left open
+    # would refuse every later test's stores for that station.
+    _OPEN.clear()
+    _CLOSED.clear()
+    _SEQ = 0

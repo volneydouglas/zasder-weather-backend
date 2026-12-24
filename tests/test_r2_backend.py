@@ -6,7 +6,6 @@ mutation-checked for the Mediums (R2-04..R2-08) plus the sharper Lows.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import os
 import sqlite3
 import time
@@ -372,7 +371,8 @@ def test_far_future_timestamp_is_clamped_to_server_time(client):
     assert last_seen <= now_ms + 16 * 60 * 1000, \
         "a future clock must not silence the staleness monitor"
 
-def test_ancient_timestamp_is_rejected(client):
+def test_ancient_timestamp_is_rejected(client, real_past_horizon):
+    # conftest lifts the age limit for the suite; this test is about it.
     assert _post_obs(client, "2020-01-01T00:00:00Z").status_code == 400
 
 def test_slightly_future_timestamp_is_kept_verbatim(client):

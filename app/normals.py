@@ -21,12 +21,11 @@ import logging
 import time
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import httpx
 
 from . import db
-from .config import settings
+from . import config
 
 log = logging.getLogger("normals")
 
@@ -205,10 +204,7 @@ async def today(lat: float, lon: float) -> dict[str, Any] | None:
         await db.set_kv(data_kv, json.dumps(
             {"station": station_id, "fetched_ms": now_ms, "days": days}))
 
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = None
+    tz = config.settings.tz
     local = datetime.now(tz)
     date_key = local.strftime("%m-%d")
     entry = days.get(date_key)

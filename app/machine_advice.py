@@ -317,6 +317,16 @@ def reset_cache() -> None:
     _CACHE["at"], _CACHE["value"] = 0.0, None
 
 
+def _reset_for_tests() -> None:
+    """Tests only: the apply path calls reset_cache() in production and must
+    not rebind the single-flight lock under a refresh that holds it
+    (CodeRabbit, PR #149); only a fresh test loop gets a fresh lock."""
+    global _LOCK, _LOCK_LOOP
+    reset_cache()
+    _LOCK = None          # rebound to each test's event loop
+    _LOCK_LOOP = None
+
+
 def _unavailable(reason: str) -> dict[str, Any]:
     return {"available": False, "reason": reason}
 

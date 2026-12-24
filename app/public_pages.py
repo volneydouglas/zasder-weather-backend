@@ -33,6 +33,7 @@ from typing import Any, Collection
 from zoneinfo import ZoneInfo
 
 from . import public_dashboard as pd
+from .coerce import finite
 
 # (key, path, label). The front page is "Now".
 NAV = (
@@ -347,7 +348,7 @@ _NO_LOW = {"windgustmph", "dailyrainin", "solarradiation", "uv"}
 def _rec_cell(rec: dict[str, Any] | None, which: str, unit: str, tz_name: str) -> str:
     if not rec or rec.get(which) is None:
         return "<td>—</td>"
-    v = pd._num(rec.get(which))
+    v = finite(rec.get(which))
     if v is None:
         return "<td>—</td>"
     at = rec.get("maxAt" if which == "max" else "minAt")
@@ -378,7 +379,7 @@ def render_records(records: dict[str, Any] | None, tz_name: str) -> str:
 
 
 def _n(v: Any, digits: int = 1, unit: str = "") -> str:
-    f = pd._num(v)
+    f = finite(v)
     return "—" if f is None else f"{f:.{digits}f}{unit}"
 
 
@@ -427,8 +428,8 @@ def render_climate(summary: dict[str, Any] | None, year: int,
             f'<td>{_n(m.get("min"))}</td>{rain_td(m.get("rain"))}'
             f'<td>{_n(m.get("hdd"), 0)}</td><td>{_n(m.get("cdd"), 0)}</td></tr>')
     t = summary.get("totals") or {}
-    highs = [pd._num(m.get("max")) for m in summary["months"]]
-    lows = [pd._num(m.get("min")) for m in summary["months"]]
+    highs = [finite(m.get("max")) for m in summary["months"]]
+    lows = [finite(m.get("min")) for m in summary["months"]]
     y_hi = max((v for v in highs if v is not None), default=None)
     y_lo = min((v for v in lows if v is not None), default=None)
     so_far = bool(today and today.year == year)
@@ -456,11 +457,11 @@ def render_normals(normal: dict[str, Any] | None, obs: dict[str, Any] | None,
     """Today against the 1991-2020 NOAA normals, when the location has them."""
     if not normal:
         return ""
-    hi_n, lo_n = pd._num(normal.get("normal_high")), pd._num(normal.get("normal_low"))
+    hi_n, lo_n = finite(normal.get("normal_high")), finite(normal.get("normal_low"))
     if hi_n is None and lo_n is None:
         return ""
     t = ((today_rec or {}).get("fields") or {}).get("tempf") or {}
-    hi, lo = pd._num(t.get("max")), pd._num(t.get("min"))
+    hi, lo = finite(t.get("max")), finite(t.get("min"))
 
     def diff(a, b):
         # From the whole degrees printed beside it (2.7 RC smoke test:
@@ -494,7 +495,7 @@ def render_storm_detail(s: dict[str, Any], tz_name: str, gust: bool = True) -> s
     """One storm's tiles. `gust=False` (a station that has never reported
     a gust, 2.7) leaves the peak gust tile out."""
     rng = ""
-    lo, hi = pd._num(s.get("min_tempf")), pd._num(s.get("max_tempf"))
+    lo, hi = finite(s.get("min_tempf")), finite(s.get("max_tempf"))
     if lo is not None and hi is not None:
         rng = f"{lo:.0f}° to {hi:.0f}°"
     tiles = [("Rain", _n(s.get("total_in"), 2, " in")),
@@ -593,7 +594,7 @@ def daily_csv(days: list[dict[str, Any]]) -> str:
                 "heating_degree_days", "cooling_degree_days"])
 
     def c(v, digits):
-        f = pd._num(v)
+        f = finite(v)
         return "" if f is None else f"{f:.{digits}f}"
     for d in days:
         w.writerow([d["day"], c(d.get("tmax"), 1), c(d.get("tmin"), 1),

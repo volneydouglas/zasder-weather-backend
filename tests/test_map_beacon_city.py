@@ -87,3 +87,44 @@ def test_the_owner_can_place_a_pin_within_a_hundred_miles_and_no_farther(client)
     assert far.status_code == 400 and "100 miles" in far.json()["detail"]
     half = client.put("/api/map", headers=H, json={"custom_lat": 33.4})
     assert half.status_code == 400
+
+
+def test_a_station_whose_id_is_not_a_mac_can_place_its_pin(client):
+    """The WeeWX extension reports as "weewx". The beacon's id is
+    uppercased, and compared with the row's own key it never matched:
+    every such owner got "no location to measure from"."""
+    import asyncio
+    import time as _time
+    from datetime import datetime, timezone
+    from app import db
+    from app import map_beacon as mb
+    stamp = datetime.fromtimestamp(_time.time() - 300, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    client.post("/ingest/custom",
+                headers={"Authorization": "Bearer test-ingest-token",
+                         "Content-Type": "application/json"},
+                json={"device": {"id": "weewx", "name": "Yard",
+                                 "coords": {"lat": CHANDLER_HOUSE[0], "lon": CHANDLER_HOUSE[1]}},
+                      "timestamp_utc": stamp, "outdoor": {"tempf": 98}})
+    pin = {"enabled": True, "location_precision": "custom", "custom_lat": 33.45, "custom_lon": -112.07}
+    for body in (pin, dict(pin, mac="weewx")):       # picked for them, then by name
+        ok = client.put("/api/map", headers=H, json=body)
+        assert ok.status_code == 200, ok.text
+        assert (ok.json()["custom_lat"], ok.json()["custom_lon"]) == (33.45, -112.07)
+    devices = asyncio.run(db.list_devices())
+    station = next(d for d in devices if d["mac"] == "weewx")
+    assert mb.published_point(asyncio.run(mb.get_config()), station, devices) == (33.45, -112.07)
+
+
+def test_two_ids_that_differ_only_in_case_never_share_a_point():
+    from app import map_beacon as mb
+    def dev(mac, lat):
+        return {"mac": mac, "lastData": {"tempf": 70},
+                "info": {"coords": {"coords": {"lat": lat, "lon": -111.9}}}}
+    mine, theirs = dev("Yard-1", 33.3), dev("YARD-1", 34.4)
+    cfg = {"enabled": True, "mac": "Yard-1", "location_precision": "exact"}
+    assert mb.published_point(cfg, mine, [theirs, mine]) is not None
+    assert mb.published_point(cfg, theirs, [theirs, mine]) is None
+    # Nothing saved: the row picked for them, not the one its uppercased id names.
+    auto = {"enabled": True, "location_precision": "exact"}
+    assert mb.published_point(auto, mine, [mine, theirs]) is not None
+    assert mb.published_point(auto, theirs, [mine, theirs]) is None

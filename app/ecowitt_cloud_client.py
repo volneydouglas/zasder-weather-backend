@@ -33,6 +33,7 @@ from datetime import datetime
 from typing import Any
 
 import httpx
+from .coerce import finite
 
 
 log = logging.getLogger("ecowitt-cloud")
@@ -212,16 +213,7 @@ _IN_PER_MM = 1.0 / 25.4
 _MI_PER_KM = 0.621371192237334
 
 
-def to_float(v: Any) -> float | None:
-    """The API's leaf values are STRINGS ("127.7"); a blank or a dash is a
-    sensor that has nothing to say."""
-    if v is None or isinstance(v, bool):
-        return None
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if f == f and f not in (float("inf"), float("-inf")) else None
+to_float = finite       # the package's one float rule (app/coerce.py); callers import it by this name
 
 
 def native(kind: str, value: float | None, unit: Any) -> float | None:

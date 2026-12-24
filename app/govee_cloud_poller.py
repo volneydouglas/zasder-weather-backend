@@ -33,6 +33,7 @@ from typing import Any
 from . import ingest
 from . import source_status
 from .govee_cloud_client import GoveeCloudClient
+from .coerce import finite
 
 log = logging.getLogger("zasder.govee")
 
@@ -45,6 +46,11 @@ MIN_INTERVAL_S = 30
 # "stopped reporting" / "reporting again" every five minutes (2026-09-06).
 REDISCOVER_AFTER_S = 10 * 60
 REPOST_AFTER_S = 2 * 60
+# 2.9: with every device resolved the account is still listed again this
+# often, so a sensor added to the account later shows up without a save of
+# the Integrations page (the poller used to list once and never again
+# while it had anything to poll). 24 listing calls a day.
+RELIST_AFTER_S = 60 * 60
 # A typed suffix shorter than this matches too easily to trust.
 SUFFIX_MIN_HEX = 4
 # Govee device types / capability instances that mark an air monitor.
@@ -132,16 +138,6 @@ def _unwrap(value: Any) -> Any:
     return value
 
 
-def _num(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        try:
-            v = float(v)
-        except (TypeError, ValueError):
-            return None
-    f = float(v)
-    return f if f == f and abs(f) != float("inf") else None
-
-
 def capability_values(state: dict[str, Any]) -> dict[str, Any]:
     """`instance -> scalar` from a device-state payload's capabilities."""
     out: dict[str, Any] = {}
@@ -207,22 +203,22 @@ def build_payload(device_id: str, listing: dict[str, Any],
     monitor is offline or reports nothing usable."""
     values = capability_values(state)
     online = values.get("online")
-    if online is not None and _num(online) == 0.0:
+    if online is not None and finite(online) == 0.0:
         return None
     air: dict[str, Any] = {}
-    co2 = _num(values.get("carbonDioxideConcentration"))
+    co2 = finite(values.get("carbonDioxideConcentration"))
     if co2 is not None:
         air["co2"] = co2
-    pm = _num(values.get("pm25"))
+    pm = finite(values.get("pm25"))
     if pm is not None:
         air["pm25"] = pm
     climate: dict[str, Any] = {}
-    t = _num(values.get("sensorTemperature"))
+    t = finite(values.get("sensorTemperature"))
     if t is not None:
         if temperature_is_celsius(listing) and str(listing.get("sku")) not in FAHRENHEIT_SKUS:
             t = t * 9.0 / 5.0 + 32.0
         climate["tempf"] = round(t, 1)
-    h = _num(values.get("sensorHumidity"))
+    h = finite(values.get("sensorHumidity"))
     if h is not None:
         climate["humidity"] = round(min(max(h, 0.0), 100.0))
     if not air and not climate:
@@ -271,6 +267,8 @@ class GoveeCloudPoller:
                         else [d.upper() for d in (devices or [])])
         self._name = name
         self._devices: dict[str, dict[str, Any]] = {}     # id -> listing
+        # Known devices the last good listing left out, still polled.
+        self._left_out: set[str] = set()
         # Typed ids the account did not list: reported as failures and
         # re-resolved every tick, never polled (CodeRabbit, PR #36).
         self._unresolved: list[str] = []
@@ -292,9 +290,23 @@ class GoveeCloudPoller:
             listed = await self._client.list_devices()
         except Exception as e:                       # noqa: BLE001
             log.warning("govee device list failed: %s", e)
+            if self._devices:
+                # A listing that failed says nothing about the account:
+                # the devices already known keep being polled, and the
+                # next listing is due on the usual clock.
+                return
             listed = []
         found = {str(d.get("device", "")).upper(): d for d in listed
                  if d.get("device") and is_supported_listing(d)}
+        # One answer that leaves a working sensor out (or lists nothing) is
+        # not yet a removal: it stays, and keeps being polled, until a
+        # second listing in a row leaves it out too. Dropped at once, its
+        # readings stopped until the next listing (2.9 pre-release review).
+        missing = {i for i in self._devices if i not in found}
+        for i in missing - self._left_out:
+            found[i] = self._devices[i]
+            log.info("govee device %s was not listed this time; keeping it", i)
+        self._left_out = missing - self._left_out
         if self._wanted:
             # A typed suffix polls the full id it resolves to; an id the
             # account does not list is kept as typed so the failure shows.
@@ -347,11 +359,13 @@ class GoveeCloudPoller:
 
     async def _tick(self) -> None:
         need = not self._devices or bool(self._unresolved)
-        if need and (self._last_discover_mono < 0
-                     or time.monotonic() - self._last_discover_mono >= REDISCOVER_AFTER_S):
-            # A typed id the account did not list may appear later (a
-            # monitor added to the account after the config was saved);
-            # asked again every ten minutes, not every tick.
+        # A typed id the account did not list may appear later (a monitor
+        # added to the account after the config was saved): asked again
+        # every ten minutes, not every tick. With nothing missing, the
+        # account is still listed hourly, for the device added later.
+        due = REDISCOVER_AFTER_S if need else RELIST_AFTER_S
+        if (self._last_discover_mono < 0
+                or time.monotonic() - self._last_discover_mono >= due):
             await self._discover()
         rows, failures = 0, 0
         last_error: str | None = None

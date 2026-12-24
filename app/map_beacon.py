@@ -36,7 +36,10 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from . import config, db
+from . import public_dashboard as _pd
+from .server_identity import ensure_server_id
 from .version import __version__
+from .coerce import finite
 
 log = logging.getLogger("zasder.map")
 
@@ -124,6 +127,7 @@ def _reset_for_tests() -> None:
     global _LOCK
     _last_publish_ms.clear()
     _LOCK = None
+    _NEAREST_CACHE.clear()
 
 
 # ── config + status (server_kv, like share_targets) ─────────────────────
@@ -351,7 +355,7 @@ def custom_point(cfg: dict[str, Any], mac: str, lat: float, lon: float
                  ) -> tuple[float, float] | None:
     """The owner's point for this station, if it still stands: set for
     THIS station and within CUSTOM_MAX_KM of where the station is now."""
-    c_lat, c_lon = _num(cfg.get("custom_lat")), _num(cfg.get("custom_lon"))
+    c_lat, c_lon = finite(cfg.get("custom_lat")), finite(cfg.get("custom_lon"))
     if c_lat is None or c_lon is None:
         return None
     if str(cfg.get("custom_mac") or "").upper() != mac.upper():
@@ -399,9 +403,8 @@ async def region_hint() -> str | None:
     beacon's coordinates are deliberately fuzzed, a lookup table would be
     wrong along every border, and the id is permanent once minted. No
     recognisable place, no prefix — the id is simply all-random then."""
-    from .main import _pd_effective
     try:
-        loc = str((await _pd_effective()).get("location") or "")
+        loc = str((await _pd.effective_config()).get("location") or "")
     except Exception:                        # noqa: BLE001
         return None
     m = _REGION_RE.search(loc.strip())
@@ -409,8 +412,7 @@ async def region_hint() -> str | None:
 
 
 async def public_page_enabled() -> bool:
-    from .main import _pd_effective
-    return bool((await _pd_effective())["enabled"])
+    return bool((await _pd.effective_config())["enabled"])
 
 
 def fuzz(lat: float, lon: float, km: float = FUZZ_KM) -> tuple[float, float]:
@@ -429,19 +431,11 @@ def fuzz(lat: float, lon: float, km: float = FUZZ_KM) -> tuple[float, float]:
     return round(max(-90.0, min(90.0, flat)), 5), round(flon, 5)
 
 
-def _num(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
-
-
 def conditions(obs: dict[str, Any]) -> dict[str, float]:
     """The outdoor readings that go out; absent stays absent."""
     out: dict[str, float] = {}
     for f in CONDITION_FIELDS:
-        v = _num(obs.get(f))
+        v = finite(obs.get(f))
         if v is not None:
             out[f] = round(v, 2)
     return out
@@ -458,6 +452,11 @@ def published_point(cfg: dict[str, Any] | None, station: dict[str, Any],
         return None
     mac = str(station.get("mac") or "").upper()
     if not mac or effective_mac(cfg, devices) != mac:
+        return None
+    # Two stations whose ids differ only in case are two stations: the one
+    # that is not shared never lends the other's point (CodeRabbit, PR #152).
+    shared = shared_device(cfg, devices)
+    if shared is not None and shared.get("mac") != station.get("mac"):
         return None
     from .share_targets import _coords
     coords = _coords(station)
@@ -653,7 +652,6 @@ async def publish_once(devices: list[dict[str, Any]], now_ms: int) -> dict[str, 
     `now_ms` is the wall clock for the staleness check and the status
     stamp; the beacon's own `sent_ms` comes from `_next_sent_ms`."""
     from . import share_targets as st
-    from .main import ensure_server_id
     cfg = await get_config()
     station = st.station_for(cfg, devices)
     if station is None:
@@ -760,6 +758,20 @@ def effective_mac(cfg: dict[str, Any] | None,
     return mac or None
 
 
+def shared_device(cfg: dict[str, Any] | None,
+                  devices: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The device `effective_mac` names, silent or not. That id is
+    uppercased (beacons are keyed so), and a device key that is not a MAC
+    keeps its own case: compared as they were, "WEEWX" never found the
+    "weewx" the WeeWX extension reports as, and its owner could not place
+    a pin. A saved key is looked up as it was saved, so an exact match wins
+    when two stations differ only in case; with none saved it is the very
+    row `station_for` picked, never a look-up of its uppercased id."""
+    from . import share_targets as st
+    want = str((cfg or {}).get("mac") or "")
+    return st._configured_device(want, devices) if want else st.station_for(cfg, devices)
+
+
 # What the PUT tells the owner when the directory did not take the
 # withdrawal. Not an error status: the switch IS off (R23).
 WITHDRAW_PENDING = ("The directory could not be reached to take the old pin down. "
@@ -811,7 +823,6 @@ async def drop_pending_withdrawal(mac: str) -> None:
 
 async def _withdraw_mac_locked(mac: str, now_ms: int) -> dict[str, Any]:
     """`withdraw_mac` for a caller already holding the lock."""
-    from .main import ensure_server_id
     server_id = await ensure_server_id()
     mac = mac.upper()
     key = await _ensure_key_locked()

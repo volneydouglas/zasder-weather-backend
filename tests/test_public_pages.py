@@ -192,12 +192,13 @@ def test_a_station_the_front_page_hides_is_not_published(public):
     other = "11:22:33:44:55:77"
     _post(public, int(time.time() * 1000), mac=other, name="Garage")
     from app import main as M, map_beacon as mb
+    from app.routers import public as _pub
     other_sid = mb.station_id(asyncio.run(M.ensure_server_id()), other)
     # Default selection: the primary station only.
     assert public.get(f"/weather/storms?station={other_sid}").status_code == 404
     settings.public_dashboard_macs = "all"
     try:
-        M._PUBLIC_PAGE_CACHE.clear()
+        _pub._PUBLIC_PAGE_CACHE.clear()
         body = public.get(f"/weather/storms?station={other_sid}").text
         assert "Garage" in body and "pp-chips" in body
     finally:
@@ -205,8 +206,8 @@ def test_a_station_the_front_page_hides_is_not_published(public):
 
 
 def test_the_front_page_and_embed_link_the_pages(public):
-    from app import main as M
-    M._PUBLIC_DASH_CACHE = None
+    from app.routers import public as _pub
+    _pub._PUBLIC_DASH_CACHE = None
     front = public.get("/").text
     assert 'class="pp-more"' in front and 'href="/weather/history"' in front
     assert 'class="pp-more-a" target="_blank"' not in front
@@ -216,23 +217,24 @@ def test_the_front_page_and_embed_link_the_pages(public):
 
 def test_a_sharing_change_reaches_the_next_page(public):
     """The pages ride the publishing-policy generation like the front page."""
-    from app import main as M, publish_policy as pp
+    from app import publish_policy as pp
+    from app.routers import public as _pub
     public.get("/weather/storms")
-    key = next(k for k in M._PUBLIC_PAGE_CACHE if k.startswith("storms:"))
-    built = M._PUBLIC_PAGE_CACHE[key]
+    key = next(k for k in _pub._PUBLIC_PAGE_CACHE if k.startswith("storms:"))
+    built = _pub._PUBLIC_PAGE_CACHE[key]
     pp.bump()
     public.get("/weather/storms")
-    assert M._PUBLIC_PAGE_CACHE[key][2] == pp.generation() != built[2]
+    assert _pub._PUBLIC_PAGE_CACHE[key][2] == pp.generation() != built[2]
 
 
 def test_the_cache_is_bounded(public):
-    from app import main as M
+    from app.routers import public as _pub
 
     async def fill():
-        for i in range(M._PUBLIC_PAGE_MAX + 10):
-            await M._public_page(f"k{i}", _const(i))
+        for i in range(_pub._PUBLIC_PAGE_MAX + 10):
+            await _pub._public_page(f"k{i}", _const(i))
     asyncio.run(fill())
-    assert len(M._PUBLIC_PAGE_CACHE) <= M._PUBLIC_PAGE_MAX
+    assert len(_pub._PUBLIC_PAGE_CACHE) <= _pub._PUBLIC_PAGE_MAX
 
 
 def _const(v):
@@ -279,6 +281,42 @@ def test_a_request_in_flight_when_sharing_is_revoked_gets_no_data(public, monkey
             r = await asyncio.wait_for(pending, 5)
             assert r.status_code == 404, (r.status_code, r.text[:200])
             assert marker not in r.text
+    asyncio.run(run())
+
+
+def test_embed_is_withheld_when_sharing_goes_off_mid_request(public, monkeypatch):
+    """/embed checked "is it on" once, then read the stations and built.
+    An owner turning sharing off in between got a dashboard built under
+    the NEW generation, which the cache's generation check therefore
+    passed (CodeRabbit, PR #152). It answers 404, like any request that
+    arrives after. The front page reads the dashboard through the same
+    helper."""
+    path, off_status = "/embed", 404
+    from app import db
+
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        real = db.list_devices
+        held_once = []
+
+        async def held(*a, **k):
+            if not held_once:                    # this request's read only
+                held_once.append(1)
+                started.set()
+                await release.wait()
+            return await real(*a, **k)
+        async with _asgi() as c:
+            on = await c.get(path)
+            assert 'class="cc-name"' in on.text, "the page shows the station while on"
+            monkeypatch.setattr(db, "list_devices", held)
+            pending = asyncio.create_task(c.get(path))
+            await asyncio.wait_for(started.wait(), 5)
+            off = await c.put("/api/public-dashboard", headers=H, json={"enabled": False})
+            assert off.status_code == 200 and off.json()["enabled"] is False
+            release.set()
+            r = await asyncio.wait_for(pending, 5)
+            assert r.status_code == off_status, (r.status_code, r.text[:200])
+            assert 'class="cc-name"' not in r.text
     asyncio.run(run())
 
 
@@ -357,7 +395,8 @@ def test_a_failed_build_is_not_shared_forever(public, monkeypatch):
 
 def test_different_pages_build_at_a_bounded_rate(public, monkeypatch):
     """A26-03: distinct addresses do not stack without limit."""
-    from app import db, main as M
+    from app import db
+    from app.routers import public as _pub
     sid = _sid(public)
 
     async def run():
@@ -377,7 +416,7 @@ def test_different_pages_build_at_a_bounded_rate(public, monkeypatch):
                    [f"/weather/history?range={r}" for r in ("7d", "30d")]
             pending = [asyncio.create_task(c.get(u)) for u in urls]
             await asyncio.sleep(0.3)
-            assert peak <= M._PUBLIC_PAGE_BUILDS
+            assert peak <= _pub._PUBLIC_PAGE_BUILDS
             release.set()
             await asyncio.gather(*pending)
     asyncio.run(run())
@@ -463,8 +502,8 @@ def test_latest_follows_the_newest_data_not_the_calendar(public):
                                (f"{date.today().year}-01-01",))
             await conn.commit()
     asyncio.run(drop_this_year())
-    from app import main as M
-    M._PUBLIC_PAGE_CACHE.clear()
+    from app.routers import public as _pub
+    _pub._PUBLIC_PAGE_CACHE.clear()
     r = public.get("/weather/reports/noaa/latest-year.txt")
     assert r.status_code == 200 and str(date.today().year - 1) in r.text
     assert public.get(f"/weather/reports/noaa/{date.today().year}.txt").status_code == 404
@@ -702,10 +741,11 @@ def test_the_ledger_keeps_rain_after_the_raw_readings_are_gone(bare):
             await conn.execute("DELETE FROM observations WHERE mac = ?", (COUNTER,))
             await conn.commit()
     asyncio.run(age_out())
-    from app import main
-    asyncio.run(main._warm_records(COUNTER))     # a live gate, not a cold cache
-    assert main._records_cached_or_warm(COUNTER) is not None
-    assert asyncio.run(main._public_shown(COUNTER, ["hourlyrainin"])) == {"hourlyrainin"}
+    from app import readings
+    from app.routers import public as _pub
+    asyncio.run(readings._warm_records(COUNTER))     # a live gate, not a cold cache
+    assert readings._records_cached_or_warm(COUNTER) is not None
+    assert asyncio.run(_pub._public_shown(COUNTER, ["hourlyrainin"])) == {"hourlyrainin"}
 
 
 _LEDGER_ARMS = {
@@ -828,7 +868,8 @@ def test_a_day_total_gauge_is_offered_storms(bare):
 # the background.
 
 def test_a_cold_records_cache_does_not_hold_up_the_page(bare, monkeypatch):
-    from app import db, main
+    from app import db, readings
+    from app.routers import public as _pub
     _seed_thermometer(bare)
     calls = []
 
@@ -842,18 +883,18 @@ def test_a_cold_records_cache_does_not_hold_up_the_page(bare, monkeypatch):
         monkeypatch.setattr(db, "records", slow_records)
         fields = ["tempf", "humidity", "baromrelin", "hourlyrainin"]
         # The page answers at once with every field (unknown is not never)...
-        shown = await asyncio.wait_for(main._public_shown(BARE, fields), 2.0)
+        shown = await asyncio.wait_for(_pub._public_shown(BARE, fields), 2.0)
         assert shown == set(fields)
         # ...and the compute it needs is under way in the background.
         await asyncio.sleep(0)
         assert calls == [BARE]
-        assert main._records_cached_or_warm(BARE) is None   # one warm, not two
+        assert readings._records_cached_or_warm(BARE) is None   # one warm, not two
         await asyncio.sleep(0)
         assert calls == [BARE]
         release.set()
-        await asyncio.gather(*list(main._WARM_TASKS))
+        await asyncio.gather(*list(readings._WARM_TASKS))
         # Warm now: the next build filters.
-        assert await main._public_shown(BARE, fields) == {"tempf"}
+        assert await _pub._public_shown(BARE, fields) == {"tempf"}
     asyncio.run(run())
 
 

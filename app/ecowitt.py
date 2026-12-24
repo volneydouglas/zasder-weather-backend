@@ -33,6 +33,7 @@ silence, not a claim.
 from __future__ import annotations
 
 from typing import Any
+from .coerce import finite
 
 # ── battery conventions ─────────────────────────────────────────────────
 # Binary flags: Ecowitt sends 1 = LOW (yes, inverted vs. AWN's stored
@@ -54,13 +55,6 @@ _BATT_VOLTS = {"wh68batt": 2.4, "wh80batt": 2.4, "wh90batt": 2.4,
                "wh40batt": 1.2,
                **{f"soilbatt{i}": 1.2 for i in range(1, 9)},
                **{f"tf_batt{i}": 1.2 for i in range(1, 9)}}
-
-
-def _f(v: Any) -> float | None:
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return None
 
 
 def _synth_mac(passkey: str) -> str | None:
@@ -102,15 +96,15 @@ def _batteries(form: dict[str, Any]) -> dict[str, float]:
     (1 = ok, 0 = low), under AWN-native names where one exists."""
     out: dict[str, float] = {}
     for k in _BATT_BINARY:
-        v = _f(form.get(k))
+        v = finite(form.get(k))
         if v in (0.0, 1.0):                 # 1 = LOW on the wire → invert
             out[k] = 0.0 if v == 1.0 else 1.0
     for k in _BATT_LEVEL:
-        v = _f(form.get(k))
+        v = finite(form.get(k))
         if v is not None and 0.0 <= v <= 5.0:
             out[k] = 0.0 if v <= 1.0 else 1.0
     for k, low_v in _BATT_VOLTS.items():
-        v = _f(form.get(k))
+        v = finite(form.get(k))
         # A binary-looking value on a voltage key is an older firmware
         # still sending the flag form — no real cell reads a flat 0 or 1 V.
         if v in (0.0, 1.0):
@@ -140,7 +134,7 @@ _CHANNEL_MAP = {
 def _channels(form: dict[str, Any]) -> dict[str, float]:
     out: dict[str, float] = {}
     for src, dest in _CHANNEL_MAP.items():
-        v = _f(form.get(src))
+        v = finite(form.get(src))
         if v is not None:
             out[dest] = v
     return out
@@ -161,7 +155,7 @@ def _rain(form: dict[str, Any]) -> dict[str, Any]:
     stored semantic itself ever changes."""
     def pick(*keys: str) -> float | None:
         for k in keys:
-            v = _f(form.get(k))
+            v = finite(form.get(k))
             if v is not None:
                 return v
         return None
@@ -213,7 +207,7 @@ def _with_imperial(form: dict[str, Any]) -> dict[str, Any]:
         for src, dest in mapping.items():
             if out.get(dest) is not None:
                 continue
-            v = _f(form.get(src))
+            v = finite(form.get(src))
             if v is not None:
                 out[dest] = convert(v)
 
@@ -247,20 +241,20 @@ def normalize(form: dict[str, Any]) -> dict[str, Any] | None:
             device["battery_outdoor"] = "normal" if batteries[k] else "low"
             break
 
-    outdoor = {"tempf": _f(form.get("tempf")),
-               "humidity": _f(form.get("humidity")),
-               "uv": _f(form.get("uv")),
-               "solar_wm2": _f(form.get("solarradiation"))}
-    indoor = {"tempf": _f(form.get("tempinf")),
-              "humidity": _f(form.get("humidityin"))}
-    wind = {"speed_mph": _f(form.get("windspeedmph")),
-            "gust_mph": _f(form.get("windgustmph")),
+    outdoor = {"tempf": finite(form.get("tempf")),
+               "humidity": finite(form.get("humidity")),
+               "uv": finite(form.get("uv")),
+               "solar_wm2": finite(form.get("solarradiation"))}
+    indoor = {"tempf": finite(form.get("tempinf")),
+              "humidity": finite(form.get("humidityin"))}
+    wind = {"speed_mph": finite(form.get("windspeedmph")),
+            "gust_mph": finite(form.get("windgustmph")),
             # The gateway's true running daily peak — without it the stored
             # maxdailygust fell back to the instantaneous gust (R11).
-            "max_daily_gust_mph": _f(form.get("maxdailygust")),
-            "direction": _f(form.get("winddir"))}
-    pressure = {"relative_inhg": _f(form.get("baromrelin")),
-                "absolute_inhg": _f(form.get("baromabsin"))}
+            "max_daily_gust_mph": finite(form.get("maxdailygust")),
+            "direction": finite(form.get("winddir"))}
+    pressure = {"relative_inhg": finite(form.get("baromrelin")),
+                "absolute_inhg": finite(form.get("baromabsin"))}
 
     return {
         "device": device,

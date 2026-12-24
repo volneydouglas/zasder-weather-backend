@@ -29,20 +29,20 @@ def public(client, monkeypatch):
 
 
 def test_a_stale_cache_restamps_its_age_on_every_serve(public, monkeypatch):
-    from app import main as M
+    from app.routers import public as _pub
     now = time.time()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     assert _post(public, stamp).status_code == 200
     assert _post(public, stamp, dev="AABBCCDDEE78").status_code == 200
-    M._PUBLIC_DASH_CACHE = None
+    _pub._PUBLIC_DASH_CACHE = None
     first = public.get("/embed").text
     m = re.search(r'data-as-of-ms="(\d+)">updated (\w+) ago', first)
     assert m, "the marker is in the page"
     # Age the READING two hours, keep the cache 'fresh': the phrase must
     # follow the reading's age, not the build's.
     aged = first.replace(m.group(0), f'data-as-of-ms="{int((now - 7200) * 1000)}">updated 0s ago')
-    built_at, html, gen = M._PUBLIC_DASH_CACHE
-    monkeypatch.setattr(M, "_PUBLIC_DASH_CACHE", (built_at, aged, gen))
+    built_at, html, gen = _pub._PUBLIC_DASH_CACHE
+    monkeypatch.setattr(_pub, "_PUBLIC_DASH_CACHE", (built_at, aged, gen))
     served = public.get("/embed").text
     assert "updated 2h ago" in served, served[:400]
     assert "updated 0s ago" not in served

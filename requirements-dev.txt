@@ -9,3 +9,6 @@ pytest-asyncio>=0.24,<2
 # rules only (F) plus syntax errors (E9). The one real 2.5 regression that
 # 2,500 tests did not catch was an F821 (R25-14). Capped like pytest-asyncio.
 ruff>=0.14,<1
+# 2.9: parallel workers (pytest.ini addopts). Capped like the others so a
+# breaking xdist release cannot turn the mirror's CI red on its own.
+pytest-xdist>=3.6,<4

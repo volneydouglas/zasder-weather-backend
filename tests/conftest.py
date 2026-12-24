@@ -16,13 +16,28 @@ from collections.abc import Iterator
 import pytest
 
 
+# Reloaded per `client` test, leaves first, app.main last. A module belongs
+# here when it binds `settings` at import (`from .config import settings`)
+# or registers something at import; tests/test_state_sweep.py fails when a
+# module binds `settings` and is missing from this list (2.9). Everything
+# else reads `config.settings` at call time and needs no reload. The
+# modules of app/private/ (not mirrored) are found by name instead, so
+# this list is the same in the mirror; they reload after the public
+# leaves and before app.main.
+RELOAD_MODULES = ["app.config", "app.maintenance",
+                  "app.db", "app.insights", "app.wu_upload",
+                  "app.capture", "app.ingest", "app.discovery",
+                  "app.alerts", "app.apns", "app.integrations",
+                  "app.main"]
+
+
 @pytest.fixture
 def temp_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     """Set the env vars the app needs and point DATABASE_PATH at a temp file
     inside a per-test directory that's torn down at the end of the test.
     Per-test directory isolation matters for siblings of the DB file like
-    /captures (capture logs) — they're
-    derived from DATABASE_PATH's parent."""
+    /captures (capture logs) and the private package's own directories —
+    they're derived from DATABASE_PATH's parent."""
     import shutil
     tmpdir = tempfile.mkdtemp(prefix="zw-test-")
     db_path = os.path.join(tmpdir, "weather.db")
@@ -91,100 +106,44 @@ def temp_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
                 # by a test never pairs with the developer's real password.
                 "WU_API_KEY", "SMTP_PASSWORD", "MQTT_PASSWORD"):
         monkeypatch.setenv(var, "")
-    # Module-level caches must not leak across tests (the public dashboard HTML
-    # and the per-MAC records cache are process-global by design). Reset only a
-    # module that is ALREADY imported: a module nobody imported yet holds no
-    # state to leak, and importing it here would bind app.main to this test's
-    # env ahead of the deliberate re-import in the `client` fixture. Deliberately
-    # unguarded — renaming a cache should fail the suite loudly, not silently
-    # stop isolating tests.
-    _m = sys.modules.get("app.main")
-    if _m is not None:
-        _m._PUBLIC_DASH_CACHE = None
-        _m._PUBLIC_PAGE_CACHE.clear()   # 2.6 public pages
-        _m._PUBLIC_PAGE_INFLIGHT.clear()
-        _m._PUBLIC_PAGE_SEM = None      # rebound to each test's event loop
-        _m._PUBLIC_DASH_LOCK = None     # rebound to each test's event loop
-        _m._PUBLIC_DASH_REFRESHING = False   # a test's leaked flag would
-        _m._PUBLIC_DASH_REFRESH_TASK = None  # silently disable SWR forever
-        _m._PUBLIC_DASH_KEEPWARM_TASK = None
-        _m._PUBLIC_DASH_LAST_BUILD_S = 0.0   # paces the keep-warm task
-        _m._OBS_COUNT_CACHE.clear()
-        _m._OBS_COUNT_TASKS.clear()
-        # The health probe's answer and its single-flight lock (round-three
-        # review SEC-G4), and the verify throttle, must not cross tests.
-        _m._HEALTHZ_CACHE = None
-        _m._HEALTHZ_LOCK = None
-        _m._SHARE_TEST_LAST.clear()
-        _m._RECORDS_CACHE.clear()
-        _m._ARRIVAL_CACHE.clear()
-        _m._SENSOR_HEALTH_CACHE.clear()
-        _m._RECORDS_LOCKS.clear()
-        _m._DB_BACKUP_JOB = {"state": "idle"}
-        _m._DB_BACKUP_TASK = None
-        _m._STORAGE_JOB = {"state": "idle"}      # 2.0 /api/storage job
-        _m._STORAGE_TASK = None
-        _m._DB_BUSY_LOG_TS.clear()       # 2.0 503 handler's log throttle
-        _m._MAP_CFG_LOCK = None          # 2.3 PUT /api/map (rebound per loop)
-        # 2.4 (D6): the test-push throttle. One test's send must not 429
-        # the next one's — and the test-EMAIL throttle beside it has the
-        # same shape, so it goes too.
-        _m._TEST_PUSH_TS = None
-        _m._TEST_ALERT_TS = None
-    # 2.5 neighbour fetch locks: an asyncio.Lock binds to its first loop.
-    _nb = sys.modules.get("app.neighbors")
-    if _nb is not None:
-        _nb._LOCKS.clear()
-    # 2.7 daily ET: the retry memory of days that had no ET, and the
-    # per-station background fills (tasks bound to a previous test's loop).
-    _det = sys.modules.get("app.daily_et")
-    if _det is not None:
-        _det._ATTEMPTED.clear()
-        _det._FILL_TASKS.clear()
-        # R27-03's invalidation generations: an invalidation a test left
-        # open would refuse every later test's stores for that station.
-        _det._OPEN.clear()
-        _det._CLOSED.clear()
-        _det._SEQ = 0
-    # 1.8 modules keep small process-global throttles; same isolation rule.
-    _wp = sys.modules.get("app.widget_push")
-    if _wp is not None:
-        _wp._reset_for_tests()
-    _st = sys.modules.get("app.share_targets")
-    if _st is not None:
-        _st._reset_for_tests()
-    _nw = sys.modules.get("app.nws_watch")
-    if _nw is not None:
-        _nw._reset_for_tests()
-    # 2.3 map beacon: the publish cadence and the mint/sign/post lock,
-    # which binds to the first loop that awaits it.
-    _mb = sys.modules.get("app.map_beacon")
-    if _mb is not None:
-        _mb._reset_for_tests()
-    # Forecast snapshots now run on EVERY tick regardless of alert
-    # transport (R7 R1) — without this stub, any tick-running test whose
-    # device carries coords makes a REAL Open-Meteo call (15s timeout ×
-    # many tests = the suite "hanging"). Tests that want the fetch
-    # monkeypatch it back explicitly.
-    import app.forecast_snapshots as _fs   # import NOW: the tick imports
-    # it lazily, so a sys.modules.get here missed the first test and let
-    # one real Open-Meteo call through per run (intermittent hang).
+    # Every process-global in app/ is reset by its OWN module's
+    # _reset_for_tests() (2.9; tests/test_state_sweep.py proves each module
+    # with a cache, lock, job table or counter has one that names every
+    # such variable). Until 2.8 this block reset them by hand, module by
+    # module, attribute by attribute: 190 lines, 21 modules, every entry
+    # added AFTER a test leaked. Reset only a module that is ALREADY
+    # imported: a module nobody imported yet holds no state to leak, and
+    # importing it here would bind app.main to this test's env ahead of the
+    # deliberate re-import in the `client` fixture.
+    for _name, _mod in list(sys.modules.items()):
+        if _name.startswith("app.") and _mod is not None:
+            _reset = getattr(_mod, "_reset_for_tests", None)
+            if _reset is not None:
+                _reset()
+    # The stubs below import their modules NOW, on purpose: the tick imports
+    # them lazily, so a sys.modules.get missed the first test and let one
+    # real network call through per run (an intermittent hang). A module
+    # imported here for the first time starts with fresh state anyway.
+    #
+    # Forecast snapshots run on EVERY tick regardless of alert transport
+    # (R7 R1) — without this stub, any tick-running test whose device
+    # carries coords makes a REAL Open-Meteo call (15s timeout × many tests
+    # = the suite "hanging"). Tests that want the fetch monkeypatch it back.
+    import app.forecast_snapshots as _fs
 
     async def _no_fetch(lat, lon):  # noqa: ANN001
         return None
     _fs._fetch_daily = _no_fetch
     _fs._fetch_twc = _no_fetch      # 2.6: TWC is archived on the same beat
     _fs._fetch_models = _no_fetch   # 2.7: the Open-Meteo models, one call
-    # 2.8 station display: its 20 s payload cache, and the two upstream
-    # calls (forecast, weather-service alerts) stubbed like the snapshots'.
+    # 2.8 station display: the two upstream calls (forecast, weather-service
+    # alerts) stubbed like the snapshots'.
     import app.station_display as _sdisp
-    _sdisp._reset_for_tests()
     _sdisp._fetch_forecast = _no_fetch
     _sdisp._fetch_alerts = _no_fetch
     # 2.8 sunset outlook: the morning report, the outlook and the display
     # all ask Open-Meteo for the sunset hour; no test reaches the network.
     import app.sunset as _sunset
-    _sunset.reset_cache()
 
     async def _no_json(url, params):  # noqa: ANN001
         return None
@@ -192,95 +151,16 @@ def temp_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     # Disk watch (1.9) reads the HOST machine's real volume — a developer
     # laptop past 85% used makes every tick fire disk_low and skews any
     # test that counts _deliver calls. Pin a healthy fake; disk tests
-    # monkeypatch their own stats back in. Import NOW for the same lazy-
-    # import reason as forecast_snapshots above.
+    # monkeypatch their own stats back in.
     import app.disk_watch as _dw
     _dw.snapshot = lambda: {"total_bytes": 8 * 1024**3,
                             "free_bytes": 4 * 1024**3,
                             "used_pct": 50.0}
-    # 2.4 (D2): the half-confirmed rise and the in-flight copy table are
-    # process-global too — one test's pending tier must not confirm the
-    # next test's first tick, and a wrapped copy that died mid-test must
-    # not silence every later disk tick.
-    _dw._reset_for_tests()
-    import app.copy_jobs as _cj
-    _cj._reset_for_tests()
-    _hw = sys.modules.get("app.health_watch")
-    if _hw is not None:
-        _hw._reset_for_tests()
-    # 2.8: tonight's-low correction is cached per station and day.
-    _fsk = sys.modules.get("app.forecast_skill")
-    if _fsk is not None:
-        _fsk._reset_for_tests()
-    # 2.1 modules with process-global job/cache state (2.1 pre-release
-    # review BE-10): a restore left "swapping" by one test must not make
-    # the next test's restore refuse, and cached advice must not leak.
-    # 2.5: the archive import slot. A task a test's shutdown reaped before
-    # it ran never reaches run_import's release, and the next test's
-    # import would be refused as "already running".
-    _ai = sys.modules.get("app.archive_import")
-    if _ai is not None:
-        _ai.release()
-    _rs = sys.modules.get("app.restore")
-    if _rs is not None:
-        _rs.JOB.clear()
-        _rs.JOB["state"] = "idle"
-        _rs._TASK = None
-        # Round two (I4): a challenge minted by one test must not satisfy
-        # the next test's upload, and app.relay appends its post-swap hook
-        # at import — the `client` fixture reloads it per test, so without
-        # this clear the list grew by one duplicate hook every test.
-        _rs._CHALLENGE = None
-        _rs.POST_SWAP_HOOKS.clear()
-    # OAuth's rate limiter and last-used stamp cache are process-global
-    # (round two, I4): only test_oauth.py reset them, so an authorize burst
-    # in one file could 429 the first request of the next.
-    _oa = sys.modules.get("app.oauth")
-    if _oa is not None:
-        _oa.reset_state()
-    _ma = sys.modules.get("app.machine_advice")
-    if _ma is not None:
-        _ma.reset_cache()
-    # app.db's guest last-used stamps are process-global for the same reason
-    # (written by the sync auth dep, flushed on list) — a stale stamp from
-    # one test must not flush into another test's database.
-    _d = sys.modules.get("app.db")
-    if _d is not None:
-        _d._GUEST_LAST_USED.clear()
-        _d._INGEST_LAST_USED.clear()
-        _d._QC_PENDING.clear()
-        _d._QC_LOCK = None     # rebound to each test's event loop
-        # R5-33 rollup cache: a value computed against one test's DB must
-        # not answer for the next test's — same isolation rule as above.
-        _d._DAILY_ROLLUP_CACHE.clear()
-        from app import forecast_hourly as _fh
-        _fh._CACHE.clear()
-        _d._YEAR_PRIOR_CACHE.clear()
-        _d._CACHE_EPOCH = 0            # 2.6 cache epoch
-        # 1.9 write-audit buffer + auth-time label cache (R12): a pending
-        # audit row from one test must not flush into another test's
-        # database, and a stale token→label entry must not attribute it.
-        _d._WRITE_AUDIT_PENDING.clear()
-        _d._GUEST_LABEL_CACHE.clear()
-        # 2.0 chart-index rebuild state: a test that patches the build
-        # in-progress flag (ingest write-behind) must not leave it set,
-        # or every later ingest test queues instead of storing.
-        _d._CHART_INDEX_BUILDING = False
-        _d._CHART_INDEX_REBUILD_NEEDED = False
-        # 2.1 maintenance lease (restore): a test that held or timed a
-        # lease must not leave the gate closed or the counter off.
-        _d._GATE_CLOSED = False
-        _d._GATE_HELD = None
-        _d._GATE_EVENT = None
-        _d._GATE_LOOP = None
-        _d._ACTIVE_CONNECTIONS = 0
-    _i = sys.modules.get("app.ingest")
-    if _i is not None:
-        _i._WRITE_BEHIND.clear()
-        _i._WRITE_BEHIND_SIZE.clear()
-        _i._WRITE_BEHIND_FAILURES.clear()
-        _i._WRITE_BEHIND_BYTES = 0
-        _i._WRITE_BEHIND_DROP_LOG_TS = 0.0
+    import app.copy_jobs  # noqa: F401  (its in-flight table joins the loop above)
+    # A test that reaches ingest without `client` (a poller driven by hand)
+    # may be the first to import it, after the autouse lift already ran.
+    import app.ingest  # noqa: F401
+    _lift_past_horizon()
     yield db_path
     shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -289,7 +169,7 @@ def temp_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 def client(temp_env: str, monkeypatch: pytest.MonkeyPatch):
     """FastAPI TestClient with a freshly-imported app + isolated DB."""
     # Force re-import so settings + app pick up the env we just set.
-    # app.apns and app.relay hold `from .config import settings` at import
+    # app.apns (and the private package's modules) hold `from .config import settings` at import
     # time — leaving them out kept them bound to the FIRST test's Settings
     # instance (a stale-object trap that only passed because every test uses
     # identical tokens). app.fcm reads env at call time and needs no reload.
@@ -300,17 +180,67 @@ def client(temp_env: str, monkeypatch: pytest.MonkeyPatch):
     # against settings.database_path — left out of this list it kept the
     # FIRST test's (deleted) tmpdir path, the same stale-object trap the
     # apns/relay entries document.
-    for mod in ["app.config", "app.maintenance",
-                "app.db", "app.insights", "app.wu_upload",
-                "app.capture", "app.ingest", "app.discovery",
-                "app.alerts", "app.apns", "app.relay", "app.integrations",
-                "app.main"]:
+    for mod in RELOAD_MODULES[:-1] + sorted(
+            m for m in importlib.sys.modules if m.startswith("app.private.")) + RELOAD_MODULES[-1:]:
         if mod in importlib.sys.modules: importlib.reload(importlib.sys.modules[mod])
     from fastapi.testclient import TestClient
     from app.main import app
     _check_story_wire_contract(monkeypatch)
     with TestClient(app) as c:
         yield c
+
+
+# A century: no literal date in the suite ages out of ingest.
+_LIFTED_PAST_HORIZON_MS = 36_500 * 86_400_000
+
+
+def _lift_past_horizon() -> None:
+    """Ingest drops a reading older than 400 days by the wall clock, and
+    tests across the suite post readings stamped May 2026 onward. They are
+    not about that limit, yet each would start failing 400 days after its
+    literal date (the first in June 2027). Set on the module directly, not
+    with monkeypatch: `client` RELOADS app.ingest, which puts the real
+    value back, so this runs again after that reload. Never imports the
+    module itself (the import needs the env `temp_env` sets)."""
+    ingest = sys.modules.get("app.ingest")
+    if ingest is None or ingest._PAST_HORIZON_MS == _LIFTED_PAST_HORIZON_MS:
+        return
+    ingest._REAL_PAST_HORIZON_MS = ingest._PAST_HORIZON_MS
+    ingest._PAST_HORIZON_MS = _LIFTED_PAST_HORIZON_MS
+
+
+@pytest.fixture(autouse=True)
+def _fixed_dates_never_age_out() -> None:
+    _lift_past_horizon()
+
+
+# Several tests reload app.ingest by hand (test_ecowitt_cloud's _fresh_db,
+# test_review_21_backend), and every reload puts the real limit back. One
+# wrapper here covers them all, and any written later.
+_real_reload = importlib.reload
+
+
+def _reload_and_lift(module):
+    out = _real_reload(module)
+    _lift_past_horizon()
+    return out
+
+
+importlib.reload = _reload_and_lift
+
+
+@pytest.fixture
+def real_past_horizon(request: pytest.FixtureRequest,
+                      monkeypatch: pytest.MonkeyPatch) -> int:
+    """For a test that IS about the age limit: the module's own value,
+    after any reload `client` does."""
+    if "client" in request.fixturenames:
+        request.getfixturevalue("client")
+    import app.ingest as ingest
+    _lift_past_horizon()
+    ms = ingest._REAL_PAST_HORIZON_MS
+    monkeypatch.setattr(ingest, "_PAST_HORIZON_MS", ms)
+    return ms
 
 
 def _check_story_wire_contract(monkeypatch: pytest.MonkeyPatch) -> None:

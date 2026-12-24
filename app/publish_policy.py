@@ -29,3 +29,11 @@ def bump() -> int:
     global _GENERATION
     _GENERATION += 1
     return _GENERATION
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _GENERATION
+    _GENERATION = 0

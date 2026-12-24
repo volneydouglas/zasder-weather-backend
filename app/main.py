@@ -1,12 +1,11 @@
 import asyncio
+import importlib.util
 import base64
 import hashlib
 import json
-import html as _html
 import math
 import logging
 import os
-import uuid
 import re
 import secrets
 import shutil
@@ -22,7 +21,7 @@ import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
+from fastapi.responses import (FileResponse, JSONResponse,
                                PlainTextResponse, Response, StreamingResponse)
 from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
@@ -33,7 +32,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .envfile import env_value
 from .limits import BodySizeLimitMiddleware
 from .updates import UpdateChecker
-from .version import CAPABILITIES, __version__
+from .version import __version__
 
 from . import db
 from . import build_guard
@@ -53,6 +52,25 @@ from .mcp import router as mcp_router
 from . import oauth
 from .oauth import router as oauth_router
 from .ingest import router as ingest_router
+from .routers import public as _public
+from . import integrations
+from . import readings
+from .auth import (_extract_bearer, _is_limited_read, require_shared_write,
+                   require_token, require_write_token)
+from .macs import format_mac
+from .server_identity import (clean_server_name, effective_server_name,
+                              ensure_server_id, has_ctl, hosting_info)
+from . import diagnostics
+# Zasder's own server-side pieces (the hosted push relay among them) live
+# in app/private/, a package the public mirror does not carry (bin/generate-public.sh excludes
+# it), so a self-hoster's tree simply lacks it. find_spec, not
+# try/except ImportError: an import error INSIDE the package must still
+# raise; only its absence is normal. app/build_guard.py and bin/deploy.sh
+# are what refuse the wrong variant on the wrong box.
+if importlib.util.find_spec(f"{__package__}.private") is not None:
+    from . import private as _private
+else:  # pragma: no cover - the public mirror
+    _private = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -281,8 +299,10 @@ async def lifespan(app: FastAPI):
     except Exception:
         log.exception("restore recovery at boot failed; continuing with the file on disk")
     await db.init_db()
+    if _private is not None:
+        await _private.init_db()
     app.state.started_at = time.time()
-    attach_file_log(settings.database_path)
+    app.state.log_file = attach_file_log(settings.database_path)
     # The server's identity for OAuth, said once where an operator looks
     # first (round-three review SEC-G2): which origin, and why that one.
     try:
@@ -353,7 +373,7 @@ async def lifespan(app: FastAPI):
         is dropped, the deferred jobs a fresh boot would schedule are
         scheduled, and the report backfill runs. Only after this does the
         restore report done."""
-        global _PUBLIC_DASH_CACHE, _STORAGE_JOB, _STORAGE_EPOCH
+        global _STORAGE_JOB, _STORAGE_EPOCH
         from . import wu_upload as _wu, share_targets as _st, alerts as _al
         # First the epoch, then the clears: a producer mid-await against
         # the OLD database fails its token check instead of refilling a
@@ -361,15 +381,15 @@ async def lifespan(app: FastAPI):
         db.invalidate_caches()
         db._YEAR_PRIOR_CACHE.clear()
         db._DAILY_ROLLUP_CACHE.clear()
-        _RECORDS_CACHE.clear()
-        _OBS_COUNT_CACHE.clear()
+        readings.forget_records()
+        readings.forget_counts()
         # 2.5 (R25-09): the arrival strips, the sensor checks and the
         # refusal counts not yet flushed all describe the old database;
         # the pending ones would otherwise be written into the new one.
         _ARRIVAL_CACHE.clear()
         _SENSOR_HEALTH_CACHE.clear()
         db._QC_PENDING.clear()
-        _PUBLIC_DASH_CACHE = None
+        _public.forget_dashboard()
         # 2.8: a finished storage job's report outranks an older cache read
         # (/api/storage), so one measured on the OLD database would outrank
         # the restored database's own cached report too. Forget a finished
@@ -559,9 +579,8 @@ async def lifespan(app: FastAPI):
                 log.exception("oauth sweep failed")
     app.state.oauth_sweep_task = asyncio.create_task(_oauth_sweep_hourly())
     # 2.7: the public page rebuilds itself before it goes stale (see
-    # _public_dashboard_keepwarm). A no-op while PUBLIC_DASHBOARD is off.
-    global _PUBLIC_DASH_KEEPWARM_TASK
-    _PUBLIC_DASH_KEEPWARM_TASK = asyncio.create_task(_public_dashboard_keepwarm())
+    # routers/public.py). A no-op while PUBLIC_DASHBOARD is off.
+    _public.start_keepwarm()
 
     # Write-lock watchdog (2026-09-02): a connection held the writer for
     # four minutes without appending a WAL frame and every write 503'd;
@@ -658,11 +677,9 @@ async def lifespan(app: FastAPI):
                                getattr(app.state, "oauth_sweep_task", None),
                                getattr(app.state, "daily_et_task", None),
                                _STORAGE_TASK,
-                               _PUBLIC_DASH_REFRESH_TASK,
-                               _PUBLIC_DASH_KEEPWARM_TASK,
                                _DB_BACKUP_TASK,
-                               *list(_WARM_TASKS),
-                               *list(_OBS_COUNT_TASKS.values()),
+                               *_public.owned_tasks(),
+                               *readings.background_tasks(),
                                *list(_daily_et_fill_tasks()))
                    # Alive, and OURS: a handle left over from another loop
                    # (a test's, or a previous lifespan's) cannot be awaited
@@ -857,6 +874,10 @@ if settings.mcp_enabled:
     app.include_router(mcp_router)
     app.include_router(oauth_router)
 app.include_router(ingest_router)
+app.include_router(_public.router)
+app.include_router(diagnostics.router)   # 2.9: /api/diagnostics + the field census
+if _private is not None:
+    _private.register(app)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
 
 
@@ -947,63 +968,6 @@ app.add_middleware(EcowittTokenScrub)
 # "blank band" report: the messages were simply never posted). Allow
 # exactly those two bodies by sha256 hash; anything else stays blocked.
 
-_EMBED_HEIGHT_SCRIPT = """
-/* Auto-height (1.7): tell the embedding page how tall this content really
-   is, so its iframe can fit exactly instead of guessing a magic number.
-   scrolling="no" clips anything below the frame's bottom edge, and a
-   clipped bottom looks identical to content that never loaded — the
-   50/50 missing-cards report (Doren, 2026-08-23). Fires on load and on
-   every content resize; a no-op when the page isn't framed. The height
-   is not sensitive, so the wildcard target is fine; the companion
-   listener verifies the SOURCE frame before trusting the number. */
-(function () {
-  if (window.parent === window) return;
-  var last = 0;
-  /* Measure the CONTENT, never the frame (2026-09-23): inside an iframe
-     documentElement.scrollHeight is at least the frame's own height, so
-     it echoed the embedding page's fallback (1750px) straight back and a
-     frame could grow but never shrink, leaving a tall empty band under
-     the cards. The body's box is its content plus padding, whatever the
-     frame's size; the corner spinner is position:fixed and adds nothing. */
-  function contentHeight() {
-    var b = document.body;
-    var cs = getComputedStyle(b);
-    return Math.ceil(b.getBoundingClientRect().height +
-                     (parseFloat(cs.marginTop) || 0) +
-                     (parseFloat(cs.marginBottom) || 0));
-  }
-  function post() {
-    var h = contentHeight();
-    if (Math.abs(h - last) < 2) return;
-    last = h;
-    window.parent.postMessage({ type: "zasder-embed-height", height: h }, "*");
-  }
-  if (window.ResizeObserver) {
-    new ResizeObserver(post).observe(document.body);
-  }
-  window.addEventListener("load", post);
-  post();
-  /* Re-broadcast on a timer (field test 2026-08-28): WordPress/Divi
-     "delay JS until interaction" optimizers attach the parent's
-     listener LATE, after every post above already fired — and with
-     static content ResizeObserver never fires again, so the iframe
-     stayed at its fallback height forever (Doren's blank band under
-     the records). Re-posting is a few bytes; the parent ignores
-     repeats. Every 3s for the first 30s catches late listeners, then
-     every 60s as a keep-alive until the page's own auto-refresh. */
-  var ticks = 0;
-  var timer = setInterval(function () {
-    ticks += 1;
-    last = 0;
-    post();
-    if (ticks === 10) {
-      clearInterval(timer);
-      setInterval(function () { last = 0; post(); }, 60000);
-    }
-  }, 3000);
-})();
-"""
-
 
 def _csp_hash(script_body: str) -> str:
     """CSP source token for one inline script: sha256 over the exact bytes
@@ -1016,12 +980,10 @@ _CSP_SCRIPT_HASHES: str | None = None
 
 
 def _csp_script_hashes() -> str:
-    # public_dashboard imports lazily elsewhere in this module (import-order
-    # dance at startup); mirror that and cache after the first request.
+    # Cached after the first request: identical for the process's life.
     global _CSP_SCRIPT_HASHES
     if _CSP_SCRIPT_HASHES is None:
-        from . import public_dashboard as _pd
-        _CSP_SCRIPT_HASHES = (_csp_hash(_EMBED_HEIGHT_SCRIPT) + " "
+        _CSP_SCRIPT_HASHES = (_csp_hash(_public.EMBED_HEIGHT_SCRIPT) + " "
                               + _csp_hash(_pd.SPINNER_SCRIPT))
     return _CSP_SCRIPT_HASHES
 
@@ -1067,283 +1029,6 @@ async def _security_headers(request: Request, call_next):
     return response
 
 
-def _extract_bearer(authorization: str | None) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="invalid token")
-    return authorization.removeprefix("Bearer ")
-
-
-# Throttled 401 logging: one line per source IP per minute, so failed bearer
-# auth is at least VISIBLE (probes used to be completely silent) without a
-# flood turning the log itself into the problem. Process-global like the other
-# caches here; plain dict is fine (mutated only on the event loop thread).
-_AUTH_FAIL_LOG_TS: dict[str, float] = {}
-_AUTH_FAIL_LOG_INTERVAL_S = 60.0
-_AUTH_FAIL_LOG_MAX_IPS = 1024
-
-
-def _log_auth_failure(request: Request | None) -> None:
-    host = (request.client.host if request and request.client else "?")[:64]
-    now = time.monotonic()
-    last = _AUTH_FAIL_LOG_TS.get(host)
-    if last is not None and now - last < _AUTH_FAIL_LOG_INTERVAL_S:
-        return
-    if len(_AUTH_FAIL_LOG_TS) >= _AUTH_FAIL_LOG_MAX_IPS:
-        _AUTH_FAIL_LOG_TS.clear()      # cheap bound; worst case one extra line per IP
-    _AUTH_FAIL_LOG_TS[host] = now
-    log.warning("rejected bearer auth from %s (throttled: 1 line/min/IP)", host)
-
-
-def require_token(request: Request,
-                  authorization: Annotated[str | None, Header()] = None) -> None:
-    """READ-allowing dep: accepts api_token, reviewer_api_token, an env
-    guest token, or an app-minted share token (db.guest_token_cache). Use
-    on GETs."""
-    try:
-        presented = _extract_bearer(authorization)
-        ok = tokens_match(presented,
-                          settings.valid_api_tokens | db.guest_token_cache())
-    except HTTPException:
-        _log_auth_failure(request)
-        raise
-    if not ok:
-        _log_auth_failure(request)
-        raise HTTPException(status_code=401, detail="invalid token")
-    # Last-used for the share screen. Second digest pass over the guest set
-    # only (tokens_match doesn't say WHICH member matched); memory-only —
-    # this dep is sync on the hot path, persistence happens on list.
-    if tokens_match(presented, db.guest_token_cache()):
-        db.touch_guest_token(presented)
-
-
-def require_write_token(request: Request,
-                        authorization: Annotated[str | None, Header()] = None) -> None:
-    """MUTATING dep: only api_token. The reviewer/demo token is read-only,
-    so it can't alter user state if the reviewer hits a write route. Use on
-    every POST/PUT/PATCH/DELETE under /api/*."""
-    try:
-        ok = tokens_match(_extract_bearer(authorization), settings.write_tokens)
-    except HTTPException:
-        _log_auth_failure(request)
-        raise
-    if not ok:
-        # Distinguish "wrong token" from "valid but read-only". The reviewer
-        # token IS valid — telling its holder "invalid token" is factually
-        # wrong, reads like broken demo credentials during App Review, and
-        # gives a real read-only user no clue that a fuller token exists.
-        # 403 (authenticated, not permitted) vs 401 (not authenticated).
-        token = _extract_bearer(authorization)
-        if tokens_match(token,
-                        settings.valid_api_tokens | db.guest_token_cache()):
-            raise HTTPException(
-                status_code=403,
-                detail="this access token is read-only — backups, restores and "
-                       "other changes need the server's full-access API token")
-        _log_auth_failure(request)
-        raise HTTPException(status_code=401, detail="invalid token")
-
-
-def require_shared_write(request: Request,
-                         authorization: Annotated[str | None, Header()] = None) -> None:
-    """STATION-OPS dep (1.9 write-share tier): the owner's api_token OR an
-    app-minted WRITE share token (zww_, guest_tokens.can_write=1).
-
-    Scope discipline: routes opt IN to this dependency one by one, and the
-    security invariants pin the exact set — station operations only
-    (rename/relocate a device, per-device alert toggles, threshold rules,
-    push registration for the holder's own phone, a storm-watch start).
-    Everything administrative — token minting, credentials, backups,
-    restores, updates, retention, webhooks, integrations, device deletion
-    — stays on require_write_token (owner only). A new mutating route
-    defaults to OWNER; widening it to this tier is a deliberate, reviewed
-    edit, never an accident. One route splits FIELDS by tier:
-    /wu-station admits shared writers for the station-ID mapping but
-    refuses its credential fields in-handler (R12 W1).
-
-    Every write-share authentication is ATTRIBUTED: the token's last-used
-    stamp advances and a write_audit row (label + token tail + method +
-    path) is queued — the per-device attribution the tier requires."""
-    try:
-        presented = _extract_bearer(authorization)
-    except HTTPException:
-        _log_auth_failure(request)
-        raise
-    if tokens_match(presented, settings.write_tokens):
-        return                                   # the owner; not audited
-    if tokens_match(presented, db.write_guest_token_cache()):
-        db.touch_guest_token(presented)
-        db.record_write_audit(presented, request.method,
-                              request.url.path)
-        return
-    if tokens_match(presented,
-                    settings.valid_api_tokens | db.guest_token_cache()):
-        raise HTTPException(
-            status_code=403,
-            detail="this access token is read-only — ask the station's "
-                   "owner for a link that can make changes")
-    _log_auth_failure(request)
-    raise HTTPException(status_code=401, detail="invalid token")
-
-
-def _is_reviewer(authorization: str | None) -> bool:
-    """True when the presented bearer is the read-only reviewer/demo token."""
-    return tokens_match(_extract_bearer(authorization), settings.reviewer_api_token)
-
-
-def _is_limited_read(authorization: str | None) -> bool:
-    """True for any read-only token that is NOT the operator's own.
-
-    Covers the reviewer/demo token and every guest share token. Both can read
-    /api/* but neither should see the operator's infrastructure: the alerts
-    response carries SMTP host, username and sender, which is the maintainer's
-    mail setup. Sharing a station with family must not also share that.
-
-    Guest tokens were admitted to the read surface without being added here,
-    so this generalises the reviewer check rather than adding a second one.
-    App-minted share tokens (db.guest_token_cache) are the same read-only
-    contract as the env guests and MUST be limited identically — they were
-    admitted to require_token's union without being added here, which handed
-    every share-link recipient the operator view: SMTP identity from
-    /api/alerts and the un-stripped home coordinates from /api/devices
-    (found by the 2026-08-20 review, same day the minting shipped).
-    """
-    if _is_reviewer(authorization):
-        return True
-    presented = _extract_bearer(authorization)
-    return tokens_match(presented,
-                        settings.guest_tokens | db.guest_token_cache())
-
-
-@app.get("/healthz")
-async def healthz() -> JSONResponse:
-    """Liveness for Fly's checks and deploy.sh. Two additions in 2.1:
-    `uid` (the effective uid, so a container whose entrypoint fell back
-    to root is visible from outside -- deploy.sh's VERIFY asserts it) and
-    a one-statement READ of the database with a short timeout, so a
-    server whose SQLite file has gone away or whose connection hangs
-    drops out of rotation instead of answering "ok" forever. It is a
-    read: a held WRITE lock does not fail it (WAL readers never wait on
-    the writer), and it must not, or a long rebuild would look like an
-    outage."""
-    import os as _os
-    db_ok = await _database_healthy()
-    body = {"status": "ok" if db_ok else "degraded", "version": __version__,
-            "uid": _os.geteuid(), "db": db_ok}
-    return JSONResponse(body, status_code=200 if db_ok else 503)
-
-
-# (path, expires_monotonic, ok): the route is unauthenticated, so one
-# probe answers every caller for a few seconds. Keyed by path so a test
-# that swaps the database between calls is not answered from the last one.
-_HEALTHZ_CACHE: tuple[str, float, bool] | None = None
-HEALTHZ_CACHE_S = 5.0
-# Single-flight (round-three review SEC-G4): the route is unauthenticated
-# and the cache was written AFTER the probe, so concurrent anonymous hits
-# during a slow probe each took a thread on the shared executor. Built
-# lazily like _PUBLIC_DASH_LOCK (a Lock binds to the loop that first
-# awaits it) and reset per test in conftest.
-_HEALTHZ_LOCK: asyncio.Lock | None = None
-
-
-def _probe_database(path: str) -> bool:
-    """One READ of the schema table through a read-only URI. `mode=ro`
-    refuses to create a file, so a volume that remounted empty answers
-    "missing" instead of gaining a schemaless weather.db from the
-    liveness check; reading sqlite_master touches the file, so a corrupt
-    one fails here instead of passing a SELECT 1 that never opened it
-    (round-two review, SEC-F2)."""
-    import os as _os
-    import sqlite3 as _sqlite3
-    from urllib.parse import quote as _quote
-    uri = "file:" + _quote(_os.path.abspath(path)) + "?mode=ro"
-    conn = _sqlite3.connect(uri, uri=True, timeout=2.0)
-    try:
-        conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-    finally:
-        conn.close()
-    return True
-
-
-def _healthz_cached(path: str, now: float) -> bool | None:
-    hit = _HEALTHZ_CACHE
-    if hit is not None and hit[0] == path and now < hit[1]:
-        return hit[2]
-    return None
-
-
-async def _database_healthy() -> bool:
-    global _HEALTHZ_CACHE, _HEALTHZ_LOCK
-    path = settings.database_path
-    cached = _healthz_cached(path, time.monotonic())
-    if cached is not None:
-        return cached
-    if _HEALTHZ_LOCK is None:
-        _HEALTHZ_LOCK = asyncio.Lock()
-    async with _HEALTHZ_LOCK:
-        # Whoever held the lock may have answered for everyone.
-        now = time.monotonic()
-        cached = _healthz_cached(path, now)
-        if cached is not None:
-            return cached
-        try:
-            ok = bool(await asyncio.wait_for(
-                asyncio.to_thread(_probe_database, path), timeout=3.0))
-        except Exception:
-            ok = False
-        _HEALTHZ_CACHE = (path, now + HEALTHZ_CACHE_S, ok)
-        return ok
-
-
-@app.get("/metrics")
-async def prometheus_metrics() -> PlainTextResponse:
-    """Prometheus exposition of every device's latest reading. Opt-in via
-    PROMETHEUS_METRICS=1 (404 otherwise); open when enabled — same data class
-    as the public dashboard. Point Prometheus/Grafana here for dashboards +
-    alerting. See app/metrics.py."""
-    if not settings.prometheus_metrics:
-        raise HTTPException(status_code=404, detail="metrics not enabled")
-    from . import metrics as _metrics
-    devices = await db.list_devices()
-    text = _metrics.render_prometheus(devices, int(time.time() * 1000))
-    return PlainTextResponse(text, media_type="text/plain; version=0.0.4; charset=utf-8")
-
-
-@app.get("/api/version")
-async def api_version() -> JSONResponse:
-    """Running version + (if the daily check has run) the latest published
-    release and whether an update is available. Open — version info is not a
-    secret in an open-source project, and the app / monitoring read it to
-    surface an update hint. See app/updates.py (opt-out with UPDATE_CHECK=0)."""
-    info = getattr(app.state, "update_info", {"version": __version__,
-                                              "latest": None,
-                                              "update_available": False,
-                                              "checked_ms": None, "enabled": False})
-    # 1.9: volume used/free for the disk holding the database, so the apps
-    # can put "· 2.1 GB free" next to the version and tint it when space
-    # runs short. Same openness class as the version itself — how full a
-    # disk is says nothing about the weather data on it. Computed per
-    # request (one statvfs); null when the path can't be statted.
-    return JSONResponse(_version_payload(info))
-
-
-def _version_payload(info: dict[str, Any]) -> dict[str, Any]:
-    """The /api/version body, shared with /api/update/check: the apps
-    REPLACE their version info with the check's answer, so a field only
-    one of them carries reads as absent after "Check for updates now".
-    2.5 (mirror issue #5): `one_tap` says how the Update button can act on
-    this box and `update_request` is a request still waiting on the
-    operator's updater, so the apps can show the button, the manual
-    command, or "requested" honestly."""
-    from . import disk_watch, self_update
-    # 2.7: `capabilities` is the stable API's feature check (API.md). It
-    # rides here and not on update_info so the seeded and the checked
-    # payloads both carry it.
-    return {**info, "capabilities": list(CAPABILITIES),
-            "disk": disk_watch.snapshot(),
-            "one_tap": self_update.one_tap_mode(),
-            "update_request": self_update.pending_request(__version__)}
-
-
 # ── 2.1 server recommendations: more disk / memory, one tap ──────────
 # Reads this machine and its volume through the Machines API the backend
 # already holds a deploy token for (self_update.py) and says whether a
@@ -1386,52 +1071,6 @@ async def api_server_advice_apply(body: ServerAdviceApplyIn) -> JSONResponse:
     return JSONResponse(out)
 
 
-@app.get("/embed", response_class=HTMLResponse)
-async def embed_page(
-    theme: str | None = Query(None, pattern="^(light|dark|auto)$"),
-) -> HTMLResponse:
-    """The public dashboard ALONE — no status chrome — served with framing
-    allowed, so an operator can put their weather inline on their own site
-    with one iframe (the way WeatherLink's embeddablePage works; asked for
-    by the first user who did exactly that with WeatherLink). Exists only
-    when the operator opted into PUBLIC_DASHBOARD; 404s otherwise, so a
-    non-public instance exposes nothing new. Same 100s-cached fragment the
-    front page uses — an embedded page adds no extra load."""
-    if not (await _pd_effective())["enabled"]:
-        raise HTTPException(status_code=404, detail="public dashboard is off")
-    from . import public_dashboard as _pd
-    devices = await db.list_devices()
-    now_ms = int(time.time() * 1000)
-    from . import public_pages as _pages
-    dash = _pages.for_embed(await _cached_public_dashboard(devices, now_ms))
-    # ?theme=light|dark pins the palette (an embedding page's theme matters
-    # more than the visitor's OS); auto/absent follows prefers-color-scheme.
-    attr = f' data-theme="{theme}"' if theme in ("light", "dark") else ""
-    page = f"""<!doctype html>
-<html lang="en"{attr}>
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="refresh" content="300">
-  <title>Zasder Weather</title>
-  <style>
-{_pd.THEME_CSS}
-    body {{ font-family: system-ui, -apple-system, sans-serif;
-            margin: 0; padding: 16px; line-height: 1.4; }}
-    .wrap {{ max-width: 720px; margin: 0 auto; }}
-{_pd.DASHBOARD_CSS}
-  </style>
-</head>
-<body><div class="wrap">
-{dash}
-</div>
-<script>{_EMBED_HEIGHT_SCRIPT}</script>
-{_pd.SPINNER_HTML}
-</body>
-</html>"""
-    return HTMLResponse(page)
-
-
 # ── The public site's deeper pages (2.6, Volney 10-10) ─────────────────
 #
 # History, records and climate, storms and reports for people without the
@@ -1443,393 +1082,6 @@ async def embed_page(
 # address for ten minutes under the publishing-policy generation, so a
 # sharing change reaches the next visitor (F26-01).
 
-_PUBLIC_PAGE_CACHE: dict[str, tuple[float, Any, int]] = {}
-_PUBLIC_PAGE_TTL_S = 600
-_PUBLIC_PAGE_MAX = 64
-# One build per (address, publishing generation), shared by every visitor
-# who arrives while it runs (addendum review A26-03): a burst of cold
-# visitors or a crawler costs one aggregation, not one each.
-_PUBLIC_PAGE_INFLIGHT: dict[tuple[str, int], "asyncio.Task"] = {}
-# And at most this many DIFFERENT pages build at once, so a crawler walking
-# every address cannot stack aggregations on a small box. Built lazily per
-# event loop (the suite runs a loop per test; see _PUBLIC_DASH_LOCK).
-_PUBLIC_PAGE_BUILDS = 3
-_PUBLIC_PAGE_SEM: "tuple[asyncio.AbstractEventLoop, asyncio.Semaphore] | None" = None
-
-
-def _public_page_sem() -> asyncio.Semaphore:
-    global _PUBLIC_PAGE_SEM
-    loop = asyncio.get_running_loop()
-    if _PUBLIC_PAGE_SEM is None or _PUBLIC_PAGE_SEM[0] is not loop:
-        _PUBLIC_PAGE_SEM = (loop, asyncio.Semaphore(_PUBLIC_PAGE_BUILDS))
-    return _PUBLIC_PAGE_SEM[1]
-
-
-async def _public_page(key: str, op) -> Any:
-    """Run `op`, the WHOLE authorized operation (choose the public station,
-    then read and render), at most once per address and publishing
-    generation, and hand its result only to visitors whose request it can
-    still answer.
-
-    If the publishing policy changes while `op` runs (sharing turned off, a
-    station removed from the public set), its result is thrown away and the
-    operation starts again from the station check, so a revoked station
-    gets a 404, never the page built for it a moment before (A26-01). A
-    policy that keeps changing gets a short "updating" answer instead."""
-    from . import publish_policy as _pp
-    for _ in range(3):
-        gen = _pp.generation()
-        hit = _PUBLIC_PAGE_CACHE.get(key)
-        if hit is not None and hit[2] == gen and time.time() - hit[0] < _PUBLIC_PAGE_TTL_S:
-            return hit[1]
-        task = _PUBLIC_PAGE_INFLIGHT.get((key, gen))
-        if task is None or task.get_loop() is not asyncio.get_running_loop():
-            async def run(key: str = key) -> Any:
-                async with _public_page_sem():
-                    t0 = time.monotonic()
-                    out = await op()
-                    took = time.monotonic() - t0
-                    if took >= _PUBLIC_DASH_SLOW_S:
-                        log.warning("public page %s took %.1fs to build",
-                                    key, took)
-                    return out
-            task = asyncio.get_running_loop().create_task(run())
-            _PUBLIC_PAGE_INFLIGHT[(key, gen)] = task
-            task.add_done_callback(
-                lambda t, k=(key, gen): _PUBLIC_PAGE_INFLIGHT.pop(k, None)
-                if _PUBLIC_PAGE_INFLIGHT.get(k) is t else None)
-        # shield: one visitor hanging up must not cancel everyone's build.
-        out = await asyncio.shield(task)
-        if gen != _pp.generation():
-            continue                    # built under a policy no longer in force
-        if len(_PUBLIC_PAGE_CACHE) >= _PUBLIC_PAGE_MAX and key not in _PUBLIC_PAGE_CACHE:
-            oldest = min(_PUBLIC_PAGE_CACHE, key=lambda k: _PUBLIC_PAGE_CACHE[k][0])
-            _PUBLIC_PAGE_CACHE.pop(oldest, None)
-        _PUBLIC_PAGE_CACHE[key] = (time.time(), out, gen)
-        return out
-    raise HTTPException(status_code=503, detail="This page is updating. Try again in a moment.")
-
-
-async def _public_station(station: str | None) -> tuple[list[tuple[str, str]], str, dict]:
-    """(every public weather station as (public id, name), the chosen id,
-    its device). 404 when the public pages are off, nothing is public, or
-    the id names no public station."""
-    eff = await _pd_effective()
-    if not eff["enabled"]:
-        raise HTTPException(status_code=404, detail="public pages are off")
-    from . import map_beacon as _mb
-    devices = await db.list_devices()
-    by_mac = {d["mac"]: d for d in devices}
-    server_id = await ensure_server_id()
-    stations = []
-    for mac in _public_macs(devices, eff):
-        d = by_mac.get(mac)
-        if d is None or db.is_air_monitor_device(d):
-            continue
-        stations.append((_mb.station_id(server_id, mac), d.get("name") or "Station", d))
-    if not stations:
-        raise HTTPException(status_code=404, detail="no public station")
-    if station:
-        hit = next((s for s in stations if s[0] == station), None)
-        if hit is None:
-            raise HTTPException(status_code=404, detail="no such public station")
-    else:
-        hit = stations[0]
-    return [(s, n) for s, n, _ in stations], hit[0], hit[2]
-
-
-def _sid_param(station: str | None) -> str | None:
-    if station is not None and not re.fullmatch(r"[0-9a-f]{16}", station):
-        raise HTTPException(status_code=404, detail="no such public station")
-    return station
-
-
-def _local_noon_ms(day: str) -> int:
-    """A station-local calendar day as the instant its noon falls on: where
-    daily values sit on a time axis."""
-    from datetime import date as _date
-    from zoneinfo import ZoneInfo
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:                            # noqa: BLE001
-        tz = timezone.utc
-    d = _date.fromisoformat(day)
-    return int(datetime(d.year, d.month, d.day, 12, tzinfo=tz).timestamp() * 1000)
-
-
-async def _public_days(mac: str, first: str, last: str) -> list[dict[str, Any]]:
-    from . import climate
-    out = []
-    for r in await climate._rollup_rows(mac, first, last):
-        d = climate._day_stats(r)
-        d["ms"] = _local_noon_ms(d["day"])
-        out.append(d)
-    return out
-
-
-async def _public_shown(mac: str, fields: list[str] | tuple[str, ...],
-                        series: dict[str, list] | None = None) -> set[str]:
-    """The fields of `fields` this station has ever reported: the public
-    dashboard's rule (`public_dashboard.shown_fields`, mirror #8) for the
-    deeper public pages, 2.7. The same inputs the dashboard uses: the
-    station's latest observation, the page's own series and the all-time
-    records (the records page already reads them through this cache). A
-    field quiet now but reported once stays; no records yet hides
-    nothing. Rain also counts the derived daily ledger (F27-02): a
-    lifetime-counter gauge has no daily figure in the records, only
-    there.
-
-    The records are read NON-blocking, as the dashboard reads them
-    (CodeRabbit, PR #113): these pages are open, and a cold all-time
-    compute can take minutes on a big archive while holding a
-    _PUBLIC_PAGE_SEM slot. A cold cache hides nothing this time and
-    starts a background warm; the next build filters."""
-    recs = _records_cached_or_warm(mac)
-    obs = await db.latest_observation(mac)
-    return set(_pd.shown_fields(list(fields), obs, series or {}, recs,
-                                measured=await _public_measured(mac, fields)))
-
-
-async def _public_rain(mac: str) -> bool:
-    """Whether the station has ever reported rain, by the public pages'
-    rule (counter-derived rain included)."""
-    from . import public_pages as pp
-    return pp.RAIN_CARD_FIELD in await _public_shown(mac, [pp.RAIN_CARD_FIELD])
-
-
-async def _public_hide(mac: str, rain: bool | None = None,
-                       has_storm: bool | None = None) -> set[str]:
-    """The nav entries a station has nothing for (Storms without a rain
-    gauge, 2.7 RC smoke test)."""
-    from . import public_pages as pp
-    if rain is None:
-        rain = await _public_rain(mac)
-    if has_storm is None:
-        has_storm = bool(await db.list_storms(mac, 1))
-    return pp.storms_hidden(rain, has_storm)
-
-
-async def _public_measured(mac: str, fields: list[str] | tuple[str, ...]) -> set[str]:
-    """The page fields with derived history in the daily ledger: rain,
-    whatever counter it came from. Asked only when a rain field is on
-    the page."""
-    if _pd.FIELD_RAIN in fields and await db.has_rain_ledger(mac):
-        return {_pd.FIELD_RAIN}
-    return set()
-
-
-@app.get("/weather/history", response_class=HTMLResponse)
-async def public_history(station: str | None = Query(None),
-                         range: str = Query("7d", pattern="^(7d|30d|1y)$")) -> HTMLResponse:
-    from . import climate, public_pages as pp
-    from .public_dashboard import _num as _pd_num
-    _sid_param(station)
-    range_key = range
-
-    async def op() -> str:
-        stations, sid, dev = await _public_station(station)
-        mac = dev["mac"]
-        days_n = pp.RANGES[range_key][0]
-        # The window the page claims to show, end to end, for every chart
-        # (A26-02): data that starts late or stops early leaves its side of
-        # the chart empty instead of stretching to fill the labels.
-        end = int(time.time() * 1000)
-        domain = (end - days_n * 86_400_000, end)
-        series: dict[str, list[tuple[int, float]]] = {}
-        if range_key != "1y":
-            rows = await db.history(mac, domain[0], domain[1], limit=2000)
-            for key in pp.HISTORY_FIELDS:
-                series[key] = [(int(r["dateutc"]), v) for r in rows
-                               if (v := _pd_num(r.get(key))) is not None]
-        days = None
-        day_domain = None
-        if settings.insights:
-            from datetime import timedelta as _td
-            today = climate.local_today()
-            first = (today - _td(days=days_n - 1)).isoformat()
-            days = await _public_days(mac, first, today.isoformat())
-            day_domain = (_local_noon_ms(first), _local_noon_ms(today.isoformat()))
-        # 2.7: the station logbook, only when the owner published it
-        # (Settings > Sharing, off by default). The notes and times only:
-        # an automatic location entry carries no coordinates.
-        log_entries = None
-        from . import logbook as _lb
-        if await _lb.public_enabled():
-            lo = min(domain[0], day_domain[0] if day_domain else domain[0])
-            log_entries = [{"id": e["id"], "ts_ms": e["ts_ms"],
-                            "note": e["note"], "field": e["field"]}
-                           for e in await _lb.list_entries(mac, lo, domain[1])]
-        # 2.7: no card for a field the station has never reported.
-        shown = await _public_shown(mac, pp.HISTORY_CARD_FIELDS, series)
-        body = (pp.station_picker(stations, sid, "/weather/history", range=range_key)
-                + pp.render_history(range_key, series, days, settings.insights, sid,
-                                    domain=domain, day_domain=day_domain,
-                                    log=log_entries, tz_name=settings.timezone,
-                                    shown=shown))
-        return pp.page("History", "history", sid, body, dev.get("name") or "",
-                       hide=await _public_hide(mac, rain=pp.RAIN_CARD_FIELD in shown))
-    return HTMLResponse(await _public_page(f"history:{station}:{range_key}", op))
-
-
-@app.get("/weather/records", response_class=HTMLResponse)
-async def public_records(station: str | None = Query(None),
-                         year: int | None = Query(None, ge=1970, le=2100)) -> HTMLResponse:
-    from . import climate, public_pages as pp
-    _sid_param(station)
-
-    async def op() -> str:
-        stations, sid, dev = await _public_station(station)
-        mac = dev["mac"]
-        recs = await _cached_records(mac)
-        body = pp.station_picker(stations, sid, "/weather/records")
-        normal = None
-        coords = ((dev.get("info") or {}).get("coords") or {}).get("coords") or {}
-        if coords.get("lat") is not None and coords.get("lon") is not None:
-            try:
-                from . import normals
-                normal = await asyncio.wait_for(
-                    normals.today(float(coords["lat"]), float(coords["lon"])), 8)
-            except Exception:                    # noqa: BLE001
-                normal = None
-        body += pp.render_normals(normal, None, (recs.get("periods") or {}).get("today"))
-        body += '<h2 class="pp-h2">Highs and lows</h2>' + pp.render_records(recs, settings.timezone)
-        if settings.insights:
-            cov = await db.rollup_coverage(mac)
-            years = sorted({int(m[:4]) for m in cov})
-            y = year or (years[-1] if years else climate.local_today().year)
-            if years and y not in years:
-                raise HTTPException(status_code=404, detail="no such year")
-            summary = await climate.year_summary(mac, y) if years else None
-            body += (f'<h2 class="pp-h2">Climate, {y}</h2>'
-                     + pp.render_climate(summary, y, years, sid, climate.local_today(),
-                                         rain=await _public_rain(mac)))
-        return pp.page("Records & climate", "records", sid, body, dev.get("name") or "",
-                       hide=await _public_hide(mac))
-    return HTMLResponse(await _public_page(f"records:{station}:{year}", op))
-
-
-@app.get("/weather/storms", response_class=HTMLResponse)
-async def public_storms(station: str | None = Query(None)) -> HTMLResponse:
-    from . import public_pages as pp
-    _sid_param(station)
-
-    async def op() -> str:
-        stations, sid, dev = await _public_station(station)
-        storms = await db.list_storms(dev["mac"], 50)
-        gust = bool(storms) and pp.GUST_CARD_FIELD in await _public_shown(
-            dev["mac"], [pp.GUST_CARD_FIELD])
-        rain = await _public_rain(dev["mac"])
-        body = (pp.station_picker(stations, sid, "/weather/storms")
-                + pp.render_storms(storms, settings.timezone, sid, gust=gust, rain=rain))
-        return pp.page("Storms", "storms", sid, body, dev.get("name") or "",
-                       hide=pp.storms_hidden(rain, bool(storms)))
-    return HTMLResponse(await _public_page(f"storms:{station}", op))
-
-
-@app.get("/weather/storms/latest", response_class=HTMLResponse)
-async def public_latest_storm(station: str | None = Query(None)) -> HTMLResponse:
-    from . import public_pages as pp
-    _sid_param(station)
-
-    async def op() -> str:
-        _stations, sid, dev = await _public_station(station)
-        storms = await db.list_storms(dev["mac"], 1)
-        gust = bool(storms) and pp.GUST_CARD_FIELD in await _public_shown(
-            dev["mac"], [pp.GUST_CARD_FIELD])
-        rain = await _public_rain(dev["mac"])
-        body = (pp.render_storm_detail(storms[0], settings.timezone, gust) if storms
-                else pp.unavailable("No storms recorded yet." if rain
-                                    else pp.NO_RAIN_STORMS_NOTE))
-        return pp.page("Latest storm", "storms", sid, body, dev.get("name") or "",
-                       hide=pp.storms_hidden(rain, bool(storms)))
-    return HTMLResponse(await _public_page(f"storm-latest:{station}", op))
-
-
-@app.get("/weather/reports", response_class=HTMLResponse)
-async def public_reports(station: str | None = Query(None)) -> HTMLResponse:
-    from . import public_pages as pp
-    _sid_param(station)
-
-    async def op() -> str:
-        stations, sid, dev = await _public_station(station)
-        cov = await db.rollup_coverage(dev["mac"]) if settings.insights else {}
-        has_storm = bool(await db.list_storms(dev["mac"], 1))
-        body = (pp.station_picker(stations, sid, "/weather/reports")
-                + pp.render_reports(sid, cov, has_storm))
-        return pp.page("Reports", "reports", sid, body, dev.get("name") or "",
-                       hide=await _public_hide(dev["mac"], has_storm=has_storm))
-    return HTMLResponse(await _public_page(f"reports:{station}", op))
-
-
-def _noaa_period(name: str) -> tuple[str, int | None, int | None]:
-    """('latest-month'|'latest-year'|'period', year, month) for a report
-    file name, or 404. Parsed before any data is read."""
-    if name == "latest-month.txt":
-        return "latest-month", None, None
-    if name == "latest-year.txt":
-        return "latest-year", None, None
-    mt = re.fullmatch(r"(\d{4})(?:-(\d{2}))?\.txt", name)
-    if not mt:
-        raise HTTPException(status_code=404, detail="no such report")
-    m = int(mt.group(2)) if mt.group(2) else None
-    if m is not None and not 1 <= m <= 12:
-        raise HTTPException(status_code=404, detail="no such month")
-    return "period", int(mt.group(1)), m
-
-
-@app.get("/weather/reports/noaa/{name}", response_class=PlainTextResponse)
-async def public_noaa(name: str, station: str | None = Query(None)) -> PlainTextResponse:
-    """latest-month.txt, latest-year.txt, YYYY.txt or YYYY-MM.txt: the
-    NOAA-format summary, the same text the apps' Reports pane holds.
-    "Latest" is the newest month or year this station has summaries for."""
-    from . import climate
-    _sid_param(station)
-    kind, y, m = _noaa_period(name)
-    if not settings.insights:
-        raise HTTPException(status_code=404, detail="no daily summaries on this server")
-
-    async def op() -> str:
-        _stations, _sid, dev = await _public_station(station)
-        cov = await db.rollup_coverage(dev["mac"])
-        if not cov:
-            raise HTTPException(status_code=404, detail="no daily summaries yet")
-        newest = max(cov)
-        yy, mm = y, m
-        if kind == "latest-month":
-            yy, mm = int(newest[:4]), int(newest[5:7])
-        elif kind == "latest-year":
-            yy, mm = int(newest[:4]), None
-        if (mm is None and not any(k.startswith(f"{yy}-") for k in cov)) or \
-                (mm is not None and f"{yy}-{mm:02d}" not in cov):
-            raise HTTPException(status_code=404, detail="no daily summaries for that period")
-        stn = dev.get("name") or "Station"
-        if mm is None:
-            return await climate.noaa_year_report(dev["mac"], stn, yy)
-        return await climate.noaa_month_report(dev["mac"], stn, yy, mm)
-    return PlainTextResponse(await _public_page(f"noaa:{station}:{name}", op))
-
-
-@app.get("/weather/data/{name}")
-async def public_daily_csv(name: str, station: str | None = Query(None)) -> Response:
-    """YYYY.csv: one row per local day of that year, the station's own
-    daily summary (high, low, mean, rain, peak gust, degree days)."""
-    from . import public_pages as pp
-    _sid_param(station)
-    mt = re.fullmatch(r"(\d{4})\.csv", name)
-    if not settings.insights or not mt:
-        raise HTTPException(status_code=404, detail="no such file")
-    y = int(mt.group(1))
-
-    async def op() -> str:
-        _stations, _sid, dev = await _public_station(station)
-        cov = await db.rollup_coverage(dev["mac"])
-        if not any(k.startswith(f"{y}-") for k in cov):
-            raise HTTPException(status_code=404, detail="no daily summaries for that year")
-        return pp.daily_csv(await _public_days(dev["mac"], f"{y}-01-01", f"{y}-12-31"))
-    body = await _public_page(f"csv:{station}:{y}", op)
-    return Response(body, media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": f'inline; filename="weather-{y}.csv"'})
-
 
 # ── Station display (2.8) ──────────────────────────────────────────────
 # A room display for a 10" screen, a TV or a spare tablet. The page is a
@@ -1837,53 +1089,6 @@ async def public_daily_csv(name: str, station: str | None = Query(None)) -> Resp
 # two routes for the readings: the anonymous one while the public dashboard
 # is on, or the token one with a READ token carried in the URL fragment
 # (never the query string, so it stays out of access logs).
-
-_DISPLAY_HTML: str | None = None
-
-
-def _display_html() -> str:
-    global _DISPLAY_HTML
-    if _DISPLAY_HTML is None:
-        _DISPLAY_HTML = (Path(__file__).parent / "static" / "display" / "index.html").read_text()
-    return _DISPLAY_HTML
-
-
-@app.get("/display", response_class=HTMLResponse)
-async def station_display_page() -> HTMLResponse:
-    """The display's shell. Open on every server because it carries no
-    readings, settings or names: what it shows comes from /display/data
-    (public stations, opt-in) or /api/display (a read token)."""
-    return HTMLResponse(_display_html(), headers={"Cache-Control": "no-cache"})
-
-
-@app.get("/display/data")
-async def station_display_public_data() -> JSONResponse:
-    """The display's readings for anonymous viewers. 404 unless the public
-    dashboard is on; only the stations the public pages show, by public id;
-    no coordinates and no indoor readings (station_display.build)."""
-    from . import map_beacon as _mb, station_display as _sd
-    eff = await _pd_effective()
-    if not eff["enabled"]:
-        raise HTTPException(status_code=404, detail="public pages are off")
-    devices = await db.list_devices()
-    by_mac = {d["mac"]: d for d in devices}
-    macs = [m for m in _public_macs(devices, eff) if m in by_mac]
-    server_id = await ensure_server_id()
-    weather = [(_mb.station_id(server_id, m), by_mac[m]) for m in macs
-               if not db.is_air_monitor_device(by_mac[m])]
-    if not weather:
-        raise HTTPException(status_code=404, detail="no public station")
-    air = next((by_mac[m] for m in macs if db.is_air_monitor_device(by_mac[m])), None)
-    place = (eff.get("location") or (await effective_server_name())["name"]
-             or "Weather")
-    coords = _sd.place_coords([d for _, d in weather])
-    # Keyed by what is public RIGHT NOW (stations, air monitor, label), so
-    # a station the owner just made private never rides a cached payload
-    # for the rest of its 20 s (CodeRabbit, PR #129).
-    key = "public:" + ",".join(m for m in macs) + "|" + place
-    payload = await _sd.cached(key, lambda: _sd.build(
-        weather, air, public=True, place=place, coords=coords))
-    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/display", dependencies=[Depends(require_token)])
@@ -1905,714 +1110,6 @@ async def station_display_data(
     out["can_write"] = tokens_match(_extract_bearer(authorization),
                                     settings.write_tokens)
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
-
-
-@app.get("/", response_class=HTMLResponse)
-@app.get("/status", response_class=HTMLResponse)
-async def status_page() -> HTMLResponse:
-    """Public read-only status page. No secrets exposed — just enough to
-    verify the deploy is alive and ingesting data. Anyone can hit this; we
-    only show device names + counts + last-poll timestamp."""
-    devices = await db.list_devices()
-    now_ms = int(time.time() * 1000)
-    rows = []
-    total_obs = 0
-    # (Counts served via _cached_observation_count below — the raw COUNT(*)
-    # per device cost ~6s of cold index I/O on a 1.7GB DB, on EVERY
-    # anonymous hit of `/`. Live-measured on Volney's box, 2026-08-26.)
-    # Find the freshest non-null tempf across all devices for the sanity-check
-    # tile. "Freshest" = highest dateutc_ms in the observations table, scoped
-    # to rows that actually have a tempf value (a few SDR-coalesced posts can
-    # land without it if the message-type cycle hasn't seen temp yet).
-    latest_temp: dict | None = None
-    for d in devices:
-        n = await _cached_observation_count(d["mac"])
-        total_obs += n
-        last_seen_ms = d.get("lastSeen")
-        last_seen_label = "—"
-        last_seen_class = "stale"
-        if last_seen_ms:
-            age = (now_ms - last_seen_ms) / 1000
-            last_seen_label = _humanize_age(age)
-            last_seen_class = "fresh" if age < 600 else ("warm" if age < 3600 else "stale")
-        # Latest observation may or may not include tempf — pick best.
-        # Coerce through pd._num, never bare float(): stored values are not
-        # guaranteed numeric (rows written before the ingest-boundary scrub
-        # can hold strings), and a ValueError here 500s the ANONYMOUS `/`
-        # page — same hardening the wind-rose loop already has.
-        obs = await db.latest_observation(d["mac"])
-        tval = _pd._num(obs.get("tempf")) if obs else None
-        if tval is not None:
-            obs_ms = obs.get("dateutc")
-            if obs_ms and (latest_temp is None or obs_ms > latest_temp["ts_ms"]):
-                latest_temp = {
-                    "tempf": tval,
-                    "ts_ms": obs_ms,
-                    "device": d.get("name") or d["mac"],
-                }
-        # Public page: mask the MAC to its last 2 bytes and DON'T publish the
-        # operator's free-text location label (it can name a home). Device
-        # name + counts + freshness stay — enough to eyeball "the deploy is
-        # alive and ingesting" without disclosing who/where.
-        raw_mac = d["mac"]
-        masked_mac = ("··:" * 4 + raw_mac[-5:]) if len(raw_mac) >= 5 else "··"
-        rows.append({
-            "name": d.get("name") or masked_mac,
-            "mac": masked_mac,
-            "count": n,
-            "last_seen": last_seen_label,
-            "last_seen_class": last_seen_class,
-        })
-
-    uptime = time.time() - getattr(app.state, "started_at", time.time())
-    update_info = getattr(app.state, "update_info", None)
-
-    # Optional public dashboard: current conditions + 24h charts for the
-    # operator's station(s), rendered in place of the app screenshots.
-    dashboard_html = ""
-    if (await _pd_effective())["enabled"] and devices:
-        dashboard_html = await _cached_public_dashboard(devices, now_ms)
-
-    return HTMLResponse(_render_status_html(
-        rows, total_obs, uptime, latest_temp, now_ms, update_info,
-        dashboard_html=dashboard_html))
-
-
-# The public dashboard is rendered for ANONYMOUS requests on `/`, and the page
-# carries a 2-minute auto-refresh — so every visitor (and every refresh, and any
-# crawler) drove a fresh 24h history aggregation per device. Cache the rendered
-# HTML for slightly less than the refresh interval: the page can't show anything
-# newer than its own refresh cadence anyway, so this costs no freshness and makes
-# the only unauthenticated compute path flat under load.
-# Row counts for the status page: cosmetic inventory stats that cost real
-# I/O (COUNT(*) over a 300k-row mac walks cold index pages every request —
-# each request opens a fresh SQLite connection, so the page cache never
-# warms). Stale-while-refresh: past the TTL the OLD count is served
-# instantly and one background task recounts; only a mac never counted
-# blocks. Reset by the test fixture like its dashboard sibling.
-_OBS_COUNT_CACHE: dict[str, tuple[float, int]] = {}
-_OBS_COUNT_TTL_S = 600
-# One in-flight recount per station (R18 finding 7): the set this replaced
-# only kept tasks alive, so every anonymous hit past the TTL spawned its
-# own COUNT(*) — 25 simultaneous refreshes made 25 six-second scans of the
-# same station. Keyed by mac; a station whose recount is still running
-# gets the stale value and no new task. Reaped at shutdown with the rest.
-_OBS_COUNT_TASKS: dict[str, asyncio.Task] = {}
-
-
-async def _cached_observation_count(mac: str) -> int:
-    now = time.time()
-    hit = _OBS_COUNT_CACHE.get(mac)
-    if hit is not None and now - hit[0] < _OBS_COUNT_TTL_S:
-        return hit[1]
-    if hit is not None:
-        running = _OBS_COUNT_TASKS.get(mac)
-        if running is None or running.done():
-            async def _recount() -> None:
-                try:
-                    token = db.cache_token()
-                    n = await db.observation_count(mac)
-                    if db.cache_token_current(token):
-                        _OBS_COUNT_CACHE[mac] = (time.time(), n)
-                except Exception:
-                    log.exception("count refresh failed for %s", mac)
-            task = asyncio.create_task(_recount())
-            _OBS_COUNT_TASKS[mac] = task
-            task.add_done_callback(
-                lambda t, m=mac: _OBS_COUNT_TASKS.pop(m, None)
-                if _OBS_COUNT_TASKS.get(m) is t else None)
-        return hit[1]
-    token = db.cache_token()
-    n = await db.observation_count(mac)
-    if db.cache_token_current(token):
-        _OBS_COUNT_CACHE[mac] = (time.time(), n)
-    return n
-
-
-# (built_at, html, publish_policy generation it was built under). Served
-# only while that generation is current: see publish_policy (F26-01).
-_PUBLIC_DASH_CACHE: tuple[float, str, int] | None = None
-_PUBLIC_DASH_TTL_S = 100
-# Serve-stale ceiling. A cold build takes ~7s on a large history (measured
-# on Doren's 1.15M-row box, 2026-08-25 — his "embed takes 10sec" report),
-# and with only the 100s TTL the first visitor after every quiet spell paid
-# it. Between TTL and this ceiling the stale page is served instantly and a
-# single background task rebuilds. The ceiling was 15 minutes on the
-# theory that an older "live" page is a lie — but a sporadically-visited
-# embed lands PAST 15 minutes on nearly every visit, so its owner ate the
-# blocking build almost every time ("cards not loading", Doren, live
-# 2026-08-28: broken at 9:49pm, loaded on the 9:50 retry — the build had
-# just finished). The page prints "updated Xm ago" and auto-refreshes
-# every 2 minutes, so a stale page is HONEST and self-healing; a blank
-# frame with a spinner reads as broken. Ceiling now 24h: blocking builds
-# happen only on the first visit after a restart.
-_PUBLIC_DASH_STALE_MAX_S = 24 * 3600
-_PUBLIC_DASH_REFRESHING = False
-# Strong ref: asyncio only weakly holds tasks, and a GC'd refresh task
-# would silently never fill the cache.
-_PUBLIC_DASH_REFRESH_TASK: "asyncio.Task | None" = None
-# Serializes cache MISSES, mirroring _RECORDS_LOCKS. The TTL alone only flattens
-# load once the cache is warm: every anonymous request arriving during a cold
-# build started its own full 24h aggregation per device, so a burst on `/` (the
-# 2-minute auto-refresh syncing up, or a crawler) multiplied the one compute this
-# cache exists to avoid — on the only unauthenticated compute path.
-# Built lazily, and reset alongside the cache by the test fixture: an
-# asyncio.Lock binds to the first loop that awaits it, so a module-level
-# instance raises "bound to a different event loop" once a second loop uses it
-# (the suite runs asyncio.run() per test). Same reason _RECORDS_LOCKS is cleared.
-_PUBLIC_DASH_LOCK: asyncio.Lock | None = None
-
-
-async def _invalidate_public_dashboard_cache() -> None:
-    """Clear the dashboard cache WITHOUT racing an in-flight build: the
-    builder assigns to the cache while holding _PUBLIC_DASH_LOCK, so a
-    lock-held clear is ordered strictly after any build that already
-    started — the stale html can never land after the clear."""
-    global _PUBLIC_DASH_CACHE, _PUBLIC_DASH_LOCK
-    if _PUBLIC_DASH_LOCK is None:
-        _PUBLIC_DASH_CACHE = None
-        return
-    async with _PUBLIC_DASH_LOCK:
-        _PUBLIC_DASH_CACHE = None
-
-
-async def _pd_effective() -> dict:
-    """Public-dashboard config, app-stored value winning field-by-field over
-    env (the WU-key/integrations precedent). This is the groundwork for the
-    1.7 apps' sharing screen: the flag the apps flip lives in server_kv, so
-    an operator can turn the public page on/off and choose primary-station
-    vs mirror-everything without touching env vars (Volney, 2026-08-21)."""
-    raw_en = await db.get_kv("public_dashboard.enabled")
-    enabled = (raw_en == "1") if raw_en in ("0", "1") else settings.public_dashboard
-    macs = await db.get_kv("public_dashboard.macs")
-    if macs is None:
-        macs = settings.public_dashboard_macs
-    loc = await db.get_kv("public_dashboard.location")
-    if loc is None:
-        loc = settings.public_dashboard_location
-    from . import logbook as _lb
-    return {"enabled": enabled, "macs": macs or None, "location": loc or None,
-            "enabled_source": "app" if raw_en in ("0", "1") else "env",
-            # 2.7: the station logbook on the public History page. App
-            # setting only (no env), OFF unless the owner turns it on.
-            "logbook": await _lb.public_enabled()}
-
-
-# 2.7: the page keeps itself fresh. Stale-while-revalidate alone meant the
-# first visitor after a quiet spell got the copy from their last visit (the
-# 15-minute-old Mac page Volney saw 10-12), and a sharing save or a restore
-# left the cache empty, so the next visitor waited on a cold build (Doren's
-# empty frame, 10-12). A background task now rebuilds the page before it
-# goes stale while PUBLIC_DASHBOARD is on, and refills an emptied cache
-# within one tick. The clear on save stays: a removed station is never
-# served, it is just rebuilt for the next visitor instead of by them.
-_PUBLIC_DASH_TICK_S = 10
-# A build at least this long is logged with its duration (promised to
-# Doren 10-13): the server's log is the only place a slow one shows.
-_PUBLIC_DASH_SLOW_S = 3.0
-_PUBLIC_DASH_LAST_BUILD_S = 0.0
-_PUBLIC_DASH_KEEPWARM_TASK: "asyncio.Task | None" = None
-
-
-async def _timed_public_dashboard_build(devices: list[dict], now_ms: int,
-                                        why: str) -> str:
-    global _PUBLIC_DASH_LAST_BUILD_S
-    t0 = time.monotonic()
-    html = await _build_public_dashboard(devices, now_ms)
-    took = time.monotonic() - t0
-    _PUBLIC_DASH_LAST_BUILD_S = took
-    if took >= _PUBLIC_DASH_SLOW_S:
-        log.warning("public dashboard build took %.1fs (%s, %d devices)",
-                    took, why, len(devices))
-    return html
-
-
-def _public_dash_refresh_age_s() -> float:
-    """How old the cached page may get before the keep-warm task rebuilds
-    it: early enough that the new copy lands inside the TTL, but never more
-    often than every fourth build-length, so a slow box (Doren's 256 MB, a
-    ~7 s build in August) spends at most a quarter of its time on it."""
-    return max(_PUBLIC_DASH_TTL_S - _PUBLIC_DASH_LAST_BUILD_S - _PUBLIC_DASH_TICK_S,
-               4 * _PUBLIC_DASH_LAST_BUILD_S)
-
-
-async def _public_dashboard_keepwarm_once() -> bool:
-    """One keep-warm tick. True when it started a rebuild."""
-    hit = _PUBLIC_DASH_CACHE
-    if _servable(hit) and time.time() - hit[0] < _public_dash_refresh_age_s():
-        return False
-    if not (await _pd_effective())["enabled"]:
-        return False
-    devices = await db.list_devices()
-    if not devices:
-        return False
-    return _refresh_public_dashboard_soon(
-        devices, int(time.time() * 1000), why="keep-warm",
-        fresh_s=_public_dash_refresh_age_s())
-
-
-async def _public_dashboard_keepwarm() -> None:
-    while True:
-        await asyncio.sleep(_PUBLIC_DASH_TICK_S)
-        try:
-            await _public_dashboard_keepwarm_once()
-        except Exception:                        # noqa: BLE001
-            log.exception("public dashboard keep-warm tick failed")
-
-
-def _refresh_public_dashboard_soon(devices: list[dict], now_ms: int,
-                                   why: str = "stale visit",
-                                   fresh_s: float | None = None) -> bool:
-    """Fire one background rebuild of the dashboard cache. At most one runs
-    at a time (the flag, not the lock, is the gate — stale requests must
-    never queue behind the build they exist to avoid). `fresh_s`: a copy
-    younger than this is left alone (the TTL unless the keep-warm task asks
-    to rebuild ahead of it). True when a rebuild was scheduled."""
-    global _PUBLIC_DASH_REFRESHING, _PUBLIC_DASH_REFRESH_TASK, _PUBLIC_DASH_LOCK
-    if fresh_s is None:
-        fresh_s = _PUBLIC_DASH_TTL_S
-    if _PUBLIC_DASH_REFRESHING:
-        return False
-    if _PUBLIC_DASH_REFRESHING:
-        return
-    # Create the lock BEFORE scheduling (sync, no await): invalidation has a
-    # no-lock fast path, and it must never coexist with a pending refresh or
-    # its clear would be unordered against _run's build+write. In practice a
-    # stale cache already implies a lock-holding build created the lock —
-    # this line makes that invariant local instead of archaeological
-    # (CodeRabbit, PR #29).
-    if _PUBLIC_DASH_LOCK is None:
-        _PUBLIC_DASH_LOCK = asyncio.Lock()
-    _PUBLIC_DASH_REFRESHING = True
-
-    async def _run() -> None:
-        global _PUBLIC_DASH_CACHE, _PUBLIC_DASH_LOCK, _PUBLIC_DASH_REFRESHING
-        from . import publish_policy as _pp
-        try:
-            if _PUBLIC_DASH_LOCK is None:
-                _PUBLIC_DASH_LOCK = asyncio.Lock()
-            async with _PUBLIC_DASH_LOCK:
-                hit = _PUBLIC_DASH_CACHE
-                if _servable(hit) and time.time() - hit[0] < fresh_s:
-                    return          # someone else already rebuilt
-                gen = _pp.generation()
-                # The station list is read AFTER the generation: a restore
-                # landing between a caller's lookup and this build would
-                # otherwise store the old database's stations under the new
-                # policy (CodeRabbit, PR #92). One landing during the build
-                # changes the generation, and the check below drops it.
-                html = await _timed_public_dashboard_build(
-                    await db.list_devices(), now_ms, why)
-                # Built under a policy that has since changed: drop it,
-                # the next visitor builds under the current one.
-                if gen == _pp.generation():
-                    _PUBLIC_DASH_CACHE = (time.time(), html, gen)
-        except Exception:
-            log.exception("background public-dashboard refresh failed")
-        finally:
-            _PUBLIC_DASH_REFRESHING = False
-
-    _PUBLIC_DASH_REFRESH_TASK = asyncio.get_running_loop().create_task(_run())
-    return True
-
-
-async def _cached_public_dashboard(devices: list[dict], now_ms: int) -> str:
-    """The cached section, with its "updated Xm ago" recomputed for this
-    serve: the cache may be up to a day old (see the stale ceiling), and
-    the phrase used to be frozen at build time."""
-    from . import public_dashboard as _pd
-    return _pd.restamp_ages(await _cached_public_dashboard_raw(devices, now_ms))
-
-
-def _servable(hit: "tuple[float, str, int] | None") -> bool:
-    """A cached page may be served (fresh or stale) only if it was built
-    under the publishing policy in force now (F26-01)."""
-    from . import publish_policy as _pp
-    return hit is not None and hit[2] == _pp.generation()
-
-
-async def _cached_public_dashboard_raw(devices: list[dict], now_ms: int) -> str:
-    global _PUBLIC_DASH_CACHE, _PUBLIC_DASH_LOCK
-    from . import publish_policy as _pp
-    hit = _PUBLIC_DASH_CACHE
-    if _servable(hit) and time.time() - hit[0] < _PUBLIC_DASH_TTL_S:
-        return hit[1]
-    # Stale-while-revalidate: between the TTL and the stale ceiling, the
-    # visitor gets the old page NOW and the rebuild happens behind them.
-    # Never a page from an older policy: that one blocks for a rebuild.
-    if _servable(hit) and time.time() - hit[0] < _PUBLIC_DASH_STALE_MAX_S:
-        _refresh_public_dashboard_soon(devices, now_ms)
-        return hit[1]
-    if _PUBLIC_DASH_LOCK is None:      # no await between test and assignment
-        _PUBLIC_DASH_LOCK = asyncio.Lock()
-    async with _PUBLIC_DASH_LOCK:
-        # Re-check under the lock: a caller that queued behind an in-flight
-        # build takes its result rather than running an identical second one.
-        hit = _PUBLIC_DASH_CACHE
-        if _servable(hit) and time.time() - hit[0] < _PUBLIC_DASH_TTL_S:
-            return hit[1]
-        # A policy change during the build makes its page unpublishable:
-        # build again under the new one. Bounded: if the settings change
-        # during every attempt (an owner flipping switches), say so rather
-        # than send a page built under a policy that is no longer in force.
-        for _ in range(3):
-            gen = _pp.generation()
-            # Re-read after the generation, as in the background refresh.
-            html = await _timed_public_dashboard_build(
-                await db.list_devices(), now_ms, "visitor waited")
-            if gen == _pp.generation():
-                _PUBLIC_DASH_CACHE = (time.time(), html, gen)
-                return html
-        return ('<div class="station"><div class="chart-empty">'
-                'This page is updating. Refresh in a moment.</div></div>')
-
-
-def _public_macs(devices: list[dict], eff: dict) -> list[str]:
-    """The stations the public pages show, in page order: the owner's
-    selection (PUBLIC_DASHBOARD_MACS or the app's sharing screen: 'all',
-    a csv, or unset for the primary station). One rule for the front page
-    and every 2.6 public page, so no page shows a station another hides."""
-    if not devices:
-        return []
-    sel = (eff["macs"] or "").strip()
-    # Air monitors render as their own card (2.0, pd.render_air_station):
-    # they are selectable like any device, by explicit mac or "all". Only
-    # the PRIMARY fallback still prefers a weather station, so a fleet
-    # whose first device is a CO2 sensor opens with the weather.
-    # (Before the air card existed the page filtered monitors out
-    # unconditionally, 2026-08-26.)
-    weather = [d for d in devices if not db.is_air_monitor_device(d)]
-    if sel.lower() == "all":
-        macs = [d["mac"] for d in devices]
-    elif sel:
-        # Match on the separator-stripped uppercase form so the operator can
-        # write the MAC colonized or compact, lower or upper case. Walk the
-        # CSV, not the devices list: the csv's order IS the page order — the
-        # app's sharing screen writes it in the user's chosen ranking
-        # (Volney, 2026-08-21). dict.fromkeys dedups while preserving order.
-        def _compact(m: str) -> str:
-            return m.upper().replace("-", "").replace(":", "")
-        by_compact = {_compact(d["mac"]): d["mac"] for d in devices}
-        want = dict.fromkeys(_compact(m) for m in sel.split(",") if m.strip())
-        macs = ([by_compact[w] for w in want if w in by_compact]
-                or [(weather or devices)[0]["mac"]])
-    else:
-        # primary = first WEATHER station (monitor-first fleets fall back).
-        macs = [(weather or devices)[0]["mac"]]
-    return macs
-
-
-async def _build_public_dashboard(devices: list[dict], now_ms: int) -> str:
-    """Gather current + 24h history for the selected station(s) and render the
-    dashboard section. Selection: PUBLIC_DASHBOARD_MACS ('all' | csv | unset →
-    primary/first device)."""
-    from . import public_dashboard as pd
-    eff = await _pd_effective()
-    if not devices:
-        # A fresh deployment with the dashboard already on: the selection
-        # below indexes devices[0], which 500'd /embed before any station
-        # ever posted (CodeRabbit on the 1.6.1 retro-review, 2026-08-21).
-        return ('<div class="station"><div class="chart-empty">'
-                'No stations reporting yet — data appears here as soon as '
-                'the first reading arrives.</div></div>')
-    fields = pd.resolve_fields(settings.public_dashboard_fields)
-    by_mac = {d["mac"]: d for d in devices}
-    macs = _public_macs(devices, eff)
-
-    start_ms = now_ms - 24 * 3600 * 1000
-    stations = []
-    # 2.6: the station map's settings, read once. They decide both the
-    # lightning rings' centre and the "on the station map" link: neither
-    # shows a station the owner has not put on the map.
-    from . import map_beacon as _mb
-    map_cfg = await _mb.get_config()
-    for mac in macs:
-        d = by_mac.get(mac)
-        if not d:
-            continue
-        obs = await db.latest_observation(mac)
-        rows = await db.history(mac, start_ms, now_ms, limit=5000)
-        if db.is_air_monitor_device(d):
-            # The air card wants one series (PM2.5; db.history carries it
-            # in both the raw and the bucketed SELECT) and none of the
-            # weather machinery: no wind rose, no records scan kicked off
-            # for a monitor, no rain periods, no summary board.
-            pm_pts, co2_pts = [], []
-            for r in rows:
-                t = r.get("dateutc")
-                if t is None:
-                    continue
-                v = pd._num(r.get("pm25"))
-                if v is not None:
-                    pm_pts.append((int(t), v))
-                c = pd._num(r.get("co2"))
-                if c is not None:
-                    co2_pts.append((int(t), c))
-            stations.append({"name": d.get("name") or mac, "obs": obs,
-                             "series": {"pm25": pm_pts, "co2": co2_pts},
-                             "air": True})
-            continue
-        # Always carry feelsLike too (overlaid on the temp chart), regardless
-        # of the selected fields.
-        series: dict[str, list] = {}
-        for key in list(fields) + ["feelsLike"]:
-            pts = []
-            for r in rows:
-                t = r.get("dateutc")
-                # pd._num, not bare float(): raw-window rows come from
-                # data_json and can carry non-numeric junk stored before the
-                # ingest scrub — a ValueError here 500s the anonymous `/`
-                # page (same guard as the wind-samples loop below).
-                v = pd._num(r.get(key))
-                if t is not None and v is not None:
-                    pts.append((int(t), v))
-            series[key] = pts
-        # Paired (direction, speed) samples for the wind rose. Both values must
-        # be finite: the cloud pollers write lastData straight through, and a
-        # NaN direction reaching int() in the rose renderer 500s the public
-        # status page for anonymous visitors.
-        wind_samples = []
-        for r in rows:
-            wd, ws = pd._num(r.get("winddir")), pd._num(r.get("windspeedmph"))
-            if wd is not None and ws is not None:
-                wind_samples.append((wd, ws))
-        # NON-blocking: never run the full-history records scan inside the
-        # status-page request. Use the cache if warm; otherwise kick off a
-        # background warm and render without the strip (it appears on a later
-        # auto-refresh). Keeps the public page fast regardless of history size.
-        recs = _records_cached_or_warm(mac)
-        # The app main page's summary boards: 24h stats from the rows already
-        # fetched, and the rain-periods row from the same enrichment /current
-        # serves — so the public page replaces a screenshot of the app rather
-        # than approximating one.
-        if obs:
-            await _fill_rain_periods(mac, obs)
-        # 2.6: lightning rings for a station with a detector that struck in
-        # the window, centred on the point the station map publishes (none
-        # = rings without a basemap; the page never shows more than that).
-        published = _mb.published_point(map_cfg, d, devices)
-        lightning = None
-        n1 = (obs or {}).get("lightning_last_1hr")
-        if isinstance(n1, (int, float)) and not isinstance(n1, bool):
-            from . import lightning_map as _lm
-            strikes = await db.recent_strikes(mac, now_ms - _lm.WINDOW_MS)
-            if strikes:
-                lightning = {"strikes": strikes, "now_ms": now_ms,
-                             "center": published,
-                             "counts": (obs.get("lightning_last_1hr"),
-                                        obs.get("lightning_last_3hr"))}
-        # 2.6 (Volney 10-10): a station that is on the map links to its pin.
-        map_url = ""
-        if published is not None:
-            map_url = (f"{_mb.directory_url()}/?station="
-                       f"{_mb.station_id(await ensure_server_id(), mac)}")
-        stations.append({"name": d.get("name") or mac, "obs": obs,
-                         "series": series, "wind_samples": wind_samples,
-                         "records": recs, "summary": pd.summary_stats(rows),
-                         "lightning": lightning, "map_url": map_url,
-                         # F27-02: the same derived-rain evidence the
-                         # deeper pages use.
-                         "measured": await _public_measured(mac, fields)})
-        # Storms is offered under the stations only when one of them has
-        # rain to make storms of (2.7 RC smoke test): the same rule as the
-        # Rain chart, judged on the rain key whatever fields the page shows.
-        st = stations[-1]
-        st["rain"] = pd.FIELD_RAIN in pd.shown_fields(
-            [pd.FIELD_RAIN], obs, series, recs,
-            st["measured"] or await _public_measured(mac, [pd.FIELD_RAIN]))
-    from . import public_pages as _pages
-    weather = [s for s in stations if not s.get("air")]
-    more = (_pages.more_links(hide=_pages.storms_hidden(
-                any(s.get("rain") for s in weather), False))
-            if weather else "")
-    return pd.render_dashboard(stations, fields, tz_name=settings.timezone,
-                               app_url=settings.public_dashboard_app_url,
-                               android_url=settings.public_dashboard_android_url,
-                               location=eff["location"], more_html=more)
-
-
-def _humanize_age(seconds: float) -> str:
-    if seconds < 60:    return f"{int(seconds)}s ago"
-    if seconds < 3600:  return f"{int(seconds // 60)}m ago"
-    if seconds < 86400: return f"{int(seconds // 3600)}h ago"
-    return f"{int(seconds // 86400)}d ago"
-
-
-_DEFAULT_HERO_HTML = """<div class="hero">
-      <div class="hero-shots">
-        <div class="hero-shot">
-          <img src="/static/dashboard.png" alt="Zasder Weather iOS app — Dashboard tab showing current conditions, 24h temperature chart, and stat tiles" loading="lazy">
-          <div class="cap">Dashboard</div>
-        </div>
-        <div class="hero-shot">
-          <img src="/static/charts.png" alt="Zasder Weather iOS app — Charts tab showing temperature time series with selectable field and time-range pickers" loading="lazy">
-          <div class="cap">Charts</div>
-        </div>
-      </div>
-      <div class="hero-copy">
-        <p>A clean, dark, fast iOS app for personal weather stations. Bring your own backend (this one) and your station data is yours, end to end. No ads, no tracking, no subscriptions.</p>
-        <p>Supports AmbientWeather and AcuRite Atlas out of the box. Multi-device dashboard, history charts across six fields, threshold-based local alerts, and a 7-day Open-Meteo forecast.</p>
-      </div>
-    </div>"""
-
-
-def _render_status_html(rows: list[dict], total_obs: int, uptime_s: float,
-                        latest_temp: dict | None = None,
-                        now_ms: int | None = None,
-                        update_info: dict | None = None,
-                        dashboard_html: str = "") -> str:
-    started = datetime.now(tz=timezone.utc).isoformat(timespec="seconds")
-    # Public dashboard on ⇒ swap the app screenshots for the live charts + an
-    # App Store link, add its CSS, and auto-refresh the page.
-    from . import public_dashboard as _pd
-    _spinner = _pd.SPINNER_HTML
-    theme_css = _pd.THEME_CSS
-    if dashboard_html:
-        dashboard_css = _pd.DASHBOARD_CSS
-        refresh_meta = '<meta http-equiv="refresh" content="120">'
-        # No banner: the App Store link rides beside the first station's
-        # temperature now (Volney: the full-width row "takes up too much
-        # room and looks strange"). render_dashboard placed it.
-        hero_html = dashboard_html
-    else:
-        dashboard_css = ""
-        refresh_meta = ""
-        hero_html = _DEFAULT_HERO_HTML
-    # Version line + "update available" banner (from the daily GitHub check).
-    ui = update_info or {}
-    _repo_url = "https://github.com/volneydouglas/zasder-weather-backend"
-    # NO origin line here. This page is PUBLIC, and `describe_origin` answers
-    # with operator configuration advice ("Fly hostname (set PUBLIC_BASE_URL
-    # for a custom domain)") plus, behind a custom domain with PUBLIC_BASE_URL
-    # unset, the fly.dev hostname a visitor had not otherwise been given —
-    # the one thing the map's link modes exist to keep off a public surface.
-    # The boot log says all of it, once, where the operator looks (SEC-G2).
-    version_html = f'<span class="ver">v{__version__}</span>'
-    update_banner = ""
-    if ui.get("update_available") and ui.get("latest"):
-        update_banner = (
-            f'<div class="update-banner">⬆ Update available: '
-            f'<strong>v{_html.escape(str(ui["latest"]))}</strong> '
-            f'(you have v{__version__}) — '
-            f'<a href="{_repo_url}/releases" target="_blank" rel="noopener">'
-            f'what\'s new →</a></div>'
-        )
-    # Escape every operator/source-supplied value before interpolating.
-    # device.name and device.location flow in through /ingest/custom from
-    # whoever is running the relay; the page is public so we can't trust them.
-    # last_seen_class is internally-controlled (whitelisted strings) so it
-    # doesn't need escaping.
-    def esc(s: object) -> str: return _html.escape(str(s), quote=True)
-    rows_html = "\n".join(
-        f'<tr><td>{esc(r["name"])}</td>'
-        f'<td class="mono">{esc(r["mac"])}</td><td class="num">{r["count"]:,}</td>'
-        f'<td class="age {r["last_seen_class"]}">{esc(r["last_seen"])}</td></tr>'
-        for r in rows
-    ) or '<tr><td colspan="4" class="muted">No devices yet — waiting for first poll.</td></tr>'
-    days = int(uptime_s // 86400)
-    hours = int((uptime_s % 86400) // 3600)
-    mins = int((uptime_s % 3600) // 60)
-    uptime_label = f"{days}d {hours}h {mins}m" if days else f"{hours}h {mins}m"
-    # Latest-temp tile contents. Renders "—" if no device has reported a
-    # tempf yet (fresh deploy, AcuRite-only with hub silent, etc.).
-    if latest_temp and now_ms:
-        temp_val_html = f'{latest_temp["tempf"]:.1f}°F'
-        age_s = max(0, (now_ms - latest_temp["ts_ms"]) / 1000)
-        temp_sub_html = (f'<div class="stat-sub">{esc(latest_temp["device"])} · '
-                        f'{esc(_humanize_age(age_s))}</div>')
-    else:
-        temp_val_html = "—"
-        temp_sub_html = '<div class="stat-sub muted">no readings yet</div>'
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  {refresh_meta}
-  <title>Zasder Weather — Status</title>
-  <style>
-{theme_css}
-    body {{ font-family: system-ui, -apple-system, sans-serif;
-            margin: 0; padding: 32px 16px; line-height: 1.4; }}
-    .wrap {{ max-width: 720px; margin: 0 auto; }}
-    h1 {{ font-size: 18px; font-weight: 600; margin: 0 0 4px; letter-spacing: -0.2px; }}
-    .sub {{ font-size: 12px; color: var(--ink-55); margin-bottom: 24px; }}
-    .grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 24px; }}
-    .ver {{ font-size: 12px; font-weight: 600; color: var(--ink-40);
-            vertical-align: middle; margin-left: 6px; }}
-    .update-banner {{ margin: 14px 0 0; padding: 10px 14px; border-radius: 8px;
-            background: rgba(212,168,83,0.14); border: 1px solid rgba(212,168,83,0.4);
-            color: #e6c56a; font-size: 13px; }}
-    .update-banner a {{ color: #e6c56a; font-weight: 700; }}
-    .stat {{ background: var(--card-bg); border: 1px solid var(--card-edge);
-              border-radius: 10px; padding: 12px; }}
-    .stat .k {{ font-size: 9px; font-weight: 800; letter-spacing: 1.2px;
-                 color: var(--ink-55); text-transform: uppercase; }}
-    .stat .v {{ font-size: 22px; font-weight: 300; margin-top: 4px;
-                 font-variant-numeric: tabular-nums; }}
-    .stat-sub {{ font-size: 9px; color: var(--ink-40); margin-top: 4px;
-                  letter-spacing: 0.3px; }}
-    @media (max-width: 540px) {{
-      .grid {{ grid-template-columns: repeat(2, 1fr); }}
-    }}
-    table {{ width: 100%; border-collapse: collapse; background: var(--card-bg);
-              border: 1px solid var(--card-edge); border-radius: 10px; overflow: hidden; }}
-    th, td {{ text-align: left; padding: 10px 12px; font-size: 12px;
-               border-bottom: 1px solid var(--card-edge); }}
-    th {{ font-size: 9px; font-weight: 800; letter-spacing: 1px; color: var(--ink-55);
-           text-transform: uppercase; background: var(--card-bg); }}
-    tr:last-child td {{ border-bottom: none; }}
-    .num, .age {{ font-variant-numeric: tabular-nums; }}
-    .muted {{ color: var(--ink-50); }}
-    .mono {{ font-family: ui-monospace, SF Mono, monospace; font-size: 10px; color: var(--ink-55); }}
-    .fresh {{ color: oklch(78% 0.14 145); }}
-    .warm  {{ color: oklch(78% 0.14 70); }}
-    .stale {{ color: oklch(70% 0.20 28); }}
-    .hero {{ margin-bottom: 24px; }}
-    .hero-shots {{ display: flex; gap: 16px; justify-content: center; margin-bottom: 16px; }}
-    .hero-shot {{ flex: 0 0 220px; }}
-    .hero-shot img {{ width: 100%; height: auto; display: block;
-                       border-radius: 28px; box-shadow: 0 8px 32px rgba(0,0,0,0.4); }}
-    .hero-shot .cap {{ font-size: 10px; color: var(--ink-40); margin-top: 8px;
-                        text-align: center; letter-spacing: 0.3px; }}
-    .hero-copy p {{ font-size: 13px; color: var(--ink-70); margin: 0 0 10px;
-                     max-width: 560px; margin-left: auto; margin-right: auto; text-align: center; }}
-    @media (max-width: 540px) {{
-      .hero-shots {{ flex-wrap: wrap; }}
-      .hero-shot {{ flex: 0 0 calc(50% - 8px); max-width: calc(50% - 8px); }}
-    }}
-    footer {{ margin-top: 24px; font-size: 10px; color: var(--ink-35); }}
-    a {{ color: oklch(70% 0.14 245); text-decoration: none; }}
-    {dashboard_css}
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <h1>Zasder Weather {version_html}</h1>
-    {update_banner}
-    {hero_html}
-    <div class="grid">
-      <div class="stat"><div class="k">Status</div><div class="v">Up</div></div>
-      <div class="stat"><div class="k">Devices</div><div class="v">{len(rows)}</div></div>
-      <div class="stat"><div class="k">Observations</div><div class="v">{total_obs:,}</div></div>
-      <div class="stat"><div class="k">Latest temp</div><div class="v">{temp_val_html}</div>{temp_sub_html}</div>
-    </div>
-    <table>
-      <thead><tr><th>Device</th><th>MAC</th><th>Rows</th><th>Last seen</th></tr></thead>
-      <tbody>
-        {rows_html}
-      </tbody>
-    </table>
-    <footer>
-      Read-only status — no auth required; the iOS app reads protected
-      endpoints under <code>/api</code>.
-      · Uptime {uptime_label} · Generated {started}
-      · <a href="https://github.com/volneydouglas/zasder-weather-backend">source</a>
-    </footer>
-  </div>
-  {_spinner}
-</body>
-</html>"""
 
 
 @app.get("/api/config/backup", dependencies=[Depends(require_write_token)])
@@ -3507,7 +2004,7 @@ async def api_update_check() -> JSONResponse:
         raise HTTPException(status_code=502,
                             detail="couldn't reach GitHub to check — "
                                    "try again in a minute")
-    return JSONResponse(_version_payload(app.state.update_info))
+    return JSONResponse(_public.version_payload(app.state.update_info))
 
 
 # ── Cloud-source integrations (Settings → Integrations) ──────────────────
@@ -3533,7 +2030,7 @@ class PublicDashboardBody(BaseModel):
 
 @app.get("/api/public-dashboard", dependencies=[Depends(require_write_token)])
 async def api_public_dashboard_get() -> dict[str, Any]:
-    return await _pd_effective()
+    return await _pd.effective_config()
 
 
 @app.put("/api/public-dashboard", dependencies=[Depends(require_write_token)])
@@ -3557,8 +2054,8 @@ async def api_public_dashboard_put(body: PublicDashboardBody) -> dict[str, Any]:
     # back into the cache after this PUT returned (CodeRabbit, 2026-08-21).
     from . import publish_policy as _pp
     _pp.bump()
-    await _invalidate_public_dashboard_cache()
-    return await _pd_effective()
+    await _public.invalidate_dashboard_cache()
+    return await _pd.effective_config()
 
 
 @app.get("/api/integrations", dependencies=[Depends(require_write_token)])
@@ -3587,15 +2084,38 @@ async def api_integrations_put(provider: str,
     try:
         await integrations.store(provider, body)
     except (TypeError, ValueError) as e:
+        sid = body.get("station_id")
+        if provider in integrations.STATION_PROVIDERS and sid not in (None, ""):
+            try:
+                int(sid)
+            except (TypeError, ValueError):
+                # The one bad value a person actually types (2.9, Thierry:
+                # his WeatherLink login). Nothing was stored, so the keys
+                # in THIS request are what can list the account.
+                rows = await integrations.stations_within_budget(provider, body)
+                have = (f" This account has: {integrations.name_stations(rows)}."
+                        if rows else "")
+                raise HTTPException(
+                    status_code=400,
+                    detail="Station ID is a number, not a name or a login."
+                           + have)
         raise HTTPException(status_code=400, detail=f"bad value: {e}")
     running = await app.state.integration_manager.apply(provider)
     # One cheap authenticated call so wrong keys never save as a silent
     # success (CODE_REVIEW_R5 R5-07; the R3-21 serverNote precedent). The
     # values persist either way — an upstream outage must not block saving —
     # but the UI gets the failure to show next to the "On" pill.
-    check = await integrations.probe(provider)
-    return {"ok": True, "running": running, "check": check,
-            "providers": await integrations.status()}
+    # 2.9: a check that failed over the station (none picked, or one the
+    # account does not have) comes with the account's stations, so the app
+    # can offer them instead of quoting ids out of a sentence. They are
+    # the check's own listing: no second upstream call, on any save.
+    stations: list[dict[str, str]] = []
+    check = await integrations.probe(provider, found=stations)
+    out: dict[str, Any] = {"ok": True, "running": running, "check": check,
+                           "providers": await integrations.status()}
+    if check is not None and stations:
+        out["stations"] = stations
+    return out
 
 
 @app.delete("/api/integrations/{provider}", dependencies=[Depends(require_write_token)])
@@ -3667,41 +2187,13 @@ async def api_sources() -> dict[str, Any]:
     return {"sources": sources, "wu_upload": uploads}
 
 
-def _strip_device_pii(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Coarsen the operator's home location for read-only tokens.
-
-    `location` is a free-text label that routinely names a house — dropped
-    entirely, same as always. Coordinates used to be dropped too, which
-    silently broke every coords-driven feature on shared installs: the sun
-    dial and the NWS weather alerts are computed client-side from station
-    coords, so guests got neither (Volney, 2026-08-23 — read-only installs
-    should match the owner wherever the difference isn't a secret). Since
-    1.7 coords are ROUNDED to one decimal (~11 km, town scale — the same
-    granularity the public dashboard's location label already publishes),
-    which keeps sunrise within a minute and the NWS zone correct while
-    still hiding the address."""
-    out = []
-    for d in devices:
-        info = {k: v for k, v in (d.get("info") or {}).items()
-                if k not in ("coords", "location")}
-        coords = ((d.get("info") or {}).get("coords") or {}).get("coords") or {}
-        try:
-            lat, lon = float(coords["lat"]), float(coords["lon"])
-            info["coords"] = {"coords": {"lat": round(lat, 1),
-                                         "lon": round(lon, 1)}}
-        except (KeyError, TypeError, ValueError):
-            pass
-        out.append({**d, "location": None, "info": info})
-    return out
-
-
 @app.get("/api/devices", dependencies=[Depends(require_token)])
 async def get_devices(
     authorization: Annotated[str | None, Header()] = None,
 ) -> JSONResponse:
     devices = await db.list_devices()
     if _is_limited_read(authorization):
-        devices = _strip_device_pii(devices)
+        devices = readings.strip_device_pii(devices)
     # 2.2: the health of the poller behind each device, so a quiet station
     # can say "AirGradient's service is not answering" instead of looking
     # like dead hardware. Process state, so it rides on here and not in
@@ -4061,7 +2553,7 @@ async def get_session(
     # Read-only installs can't see (or set) the forecast-source picker, so
     # they follow the server: a configured WU key means the owner set up
     # TWC, and guests should see the same forecast (Volney, 2026-08-23).
-    src = "twc" if await effective_wu_key() else "open-meteo"
+    src = "twc" if await integrations.effective_wu_key() else "open-meteo"
     # 2.1: the server names itself and says what THIS token is to it, so
     # an app holding several connections (2.2) can label each one.
     name = await effective_server_name()
@@ -4085,61 +2577,6 @@ async def get_session(
                          "map_directory_url": str(settings.map_directory_url).rstrip("/")})
 
 
-SERVER_ID_KEY = "server_id"
-
-
-async def ensure_server_id() -> str:
-    """The server's stable identity: a UUID minted on first boot and kept in
-    the database beside the data it identifies. Idempotent."""
-    existing = await db.get_kv(SERVER_ID_KEY)
-    if existing and len(existing) >= 8:
-        return existing
-    new = str(uuid.uuid4())
-    await db.set_kv(SERVER_ID_KEY, new)
-    # A concurrent first caller may have won; the stored value is the truth.
-    return (await db.get_kv(SERVER_ID_KEY)) or new
-
-
-def hosting_info() -> dict[str, Any]:
-    """Where this server runs, from the platform's own environment. Fly
-    injects FLY_APP_NAME and FLY_REGION into every machine; anything else
-    is reported as 'other' rather than guessed at."""
-    app_name = os.environ.get("FLY_APP_NAME")
-    if app_name:
-        return {"platform": "fly", "region": os.environ.get("FLY_REGION"),
-                "app": app_name}
-    return {"platform": "other", "region": None, "app": None}
-
-
-SERVER_NAME_MAX = 60
-
-
-def _clean_server_name(raw: str | None) -> str | None:
-    """One line, trimmed, bounded; None when empty or unprintable."""
-    if raw is None:
-        return None
-    name = " ".join(str(raw).split())
-    if not name or _has_ctl(name):
-        return None
-    return name[:SERVER_NAME_MAX]
-
-
-async def effective_server_name() -> dict[str, Any]:
-    """{'name': str|None, 'source': 'app'|'env'|'location'|'none'}: the
-    app-set name, else SERVER_NAME in the env, else the public dashboard's
-    location, else nothing."""
-    stored = _clean_server_name(await db.get_kv("server_name"))
-    if stored:
-        return {"name": stored, "source": "app"}
-    env = _clean_server_name(settings.server_name)
-    if env:
-        return {"name": env, "source": "env"}
-    loc = _clean_server_name(settings.public_dashboard_location)
-    if loc:
-        return {"name": loc, "source": "location"}
-    return {"name": None, "source": "none"}
-
-
 class ServerNameIn(BaseModel):
     """Empty forgets the app value (env, then the public location, take
     over)."""
@@ -4153,7 +2590,7 @@ async def get_server_name() -> JSONResponse:
 
 @app.put("/api/config/server-name", dependencies=[Depends(require_write_token)])
 async def put_server_name(body: ServerNameIn) -> JSONResponse:
-    name = _clean_server_name(body.name)
+    name = clean_server_name(body.name)
     if body.name.strip() and name is None:
         raise HTTPException(status_code=400, detail="name must be printable text")
     await db.set_kv("server_name", name)
@@ -4232,11 +2669,6 @@ async def get_recent_alerts(limit: int = 50) -> JSONResponse:
     return JSONResponse({"alerts": await db.recent_alerts(limit)})
 
 
-def _has_ctl(s: str) -> bool:
-    """True if the string contains an ASCII control character (incl. \\n)."""
-    return any(ord(c) < 32 or ord(c) == 127 for c in s)
-
-
 # ── 2.8: the crawlspace freeze watch (Doren). Owner-only both ways like the
 # other alert settings; the config lives in server_kv (crawlspace_watch).
 
@@ -4262,7 +2694,6 @@ async def put_crawlspace_watch(body: CrawlspaceWatchIn) -> JSONResponse:
     """Partial update; omitted fields keep their value."""
     from dataclasses import asdict
     from . import crawlspace_watch as cw
-    from .ingest import _format_mac
     c = await cw.load_config()
     if body.enabled is not None:
         c.enabled = body.enabled
@@ -4276,14 +2707,172 @@ async def put_crawlspace_watch(body: CrawlspaceWatchIn) -> JSONResponse:
         c.sensor_urgent_f = float(body.sensor_urgent_f)
     if body.sensor_mac is not None:
         mac = body.sensor_mac.strip()
-        if mac and not any(d["mac"] == _format_mac(mac) for d in await db.list_devices()):
+        if mac and not any(d["mac"] == format_mac(mac) for d in await db.list_devices()):
             raise HTTPException(status_code=404, detail=f"unknown device {mac}")
-        c.sensor_mac = _format_mac(mac) if mac else None
+        c.sensor_mac = format_mac(mac) if mac else None
     if c.sensor_urgent_f > c.sensor_watch_f:
         raise HTTPException(status_code=400,
                             detail="the urgent level must be at or below the watch level")
     await cw.save_config(c)
     return JSONResponse(asdict(c))
+
+
+# ── 2.9: seasonal heads-ups (Doren's Automower winter storage). A small
+# list in server_kv (seasonal_headsup); owner-only both ways like the
+# crawlspace watch. Temperatures are °F.
+
+class HeadsUpIn(BaseModel):
+    preset: str | None = Field(default=None, max_length=32)
+    enabled: bool | None = None
+    muted: bool | None = None
+    email: bool | None = None
+    title: str | None = Field(default=None, max_length=200)
+    message: str | None = Field(default=None, max_length=1000)
+    threshold_f: float | None = Field(default=None, ge=-40, le=120)
+    days: int | None = Field(default=None, ge=1, le=15)
+    notice_days: int | None = Field(default=None, ge=1, le=15)
+
+
+def _apply_headsup(h, body: HeadsUpIn) -> None:
+    """Partial update onto one heads-up; raises 400 on a pair of day
+    counts the 16-day forecast cannot hold or on an empty title."""
+    from . import seasonal_headsup as sh
+    if body.preset is not None and body.preset.strip():
+        h.preset = body.preset.strip()[:32]
+    for key in ("enabled", "muted", "email"):
+        v = getattr(body, key)
+        if v is not None:
+            setattr(h, key, v)
+    if body.title is not None:
+        title = sh.clean_text(body.title, sh.TITLE_MAX)
+        if not title:
+            raise HTTPException(status_code=400, detail="the title cannot be empty")
+        h.title = title
+    if body.message is not None:
+        h.message = sh.clean_text(body.message, sh.MESSAGE_MAX) or ""
+    if body.threshold_f is not None:
+        h.threshold_f = float(body.threshold_f)
+    if body.days is not None:
+        h.days = int(body.days)
+    if body.notice_days is not None:
+        h.notice_days = int(body.notice_days)
+    if h.days + h.notice_days > sh.FORECAST_DAYS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"the days in a row and the days of notice must add up to "
+                   f"{sh.FORECAST_DAYS} or fewer (the forecast is "
+                   f"{sh.FORECAST_DAYS} days long)")
+
+
+# Add, edit and remove each read the whole list, change it and write it
+# back across awaits; two at once would drop one's change after it had
+# answered 200 (CodeRabbit, #164). The lock lives beside the store
+# (seasonal_headsup.write_lock) because a config restore and the
+# monitor's tick write the same two keys and take it too.
+def _headsup_lock() -> asyncio.Lock:
+    from . import seasonal_headsup as sh
+    return sh.write_lock()
+
+
+@app.get("/api/alerts/headsups", dependencies=[Depends(require_write_token)])
+async def get_headsups() -> JSONResponse:
+    from . import seasonal_headsup as sh
+    return JSONResponse(await sh.listing())
+
+
+@app.post("/api/alerts/headsups", dependencies=[Depends(require_write_token)])
+async def post_headsup(body: HeadsUpIn) -> JSONResponse:
+    """Adds a heads-up; omitted fields take the Automower defaults."""
+    from . import seasonal_headsup as sh
+    async with _headsup_lock():
+        c = await sh.load_config()
+        if len(c.items) >= sh.MAX_ITEMS:
+            raise HTTPException(status_code=400,
+                                detail=f"at most {sh.MAX_ITEMS} heads-ups")
+        h = sh.HeadsUp(id=sh.new_id())
+        while c.find(h.id) is not None:
+            h.id = sh.new_id()
+        _apply_headsup(h, body)
+        c.items.append(h)
+        await sh.save_config(c)
+    return JSONResponse(sh.public_item(h, None))
+
+
+@app.put("/api/alerts/headsups/{headsup_id}", dependencies=[Depends(require_write_token)])
+async def put_headsup(headsup_id: str, body: HeadsUpIn) -> JSONResponse:
+    """Partial update; omitted fields keep their value. Turning a heads-up
+    back on re-arms it for this season."""
+    from . import seasonal_headsup as sh
+    async with _headsup_lock():
+        c = await sh.load_config()
+        h = c.find(headsup_id)
+        if h is None:
+            raise HTTPException(status_code=404, detail="no such heads-up")
+        was_on = h.enabled
+        _apply_headsup(h, body)
+        await sh.save_config(c)
+        st = await sh.load_state()
+        if h.enabled and not was_on:
+            row = st.get(h.id)
+            rearmed = isinstance(row, dict) and row.pop("sentMs", None) is not None
+            # The next tick reads the forecast for it rather than waiting
+            # out the six hours since the last look, or the half hour a
+            # failed fetch asked for (the retry is checked first).
+            looked = st.pop("checkedMs", None) is not None
+            retrying = st.pop("retryAtMs", None) is not None
+            if rearmed or looked or retrying:
+                await sh.save_state(st)
+    return JSONResponse(sh.public_item(h, st.get(h.id)))
+
+
+@app.delete("/api/alerts/headsups/{headsup_id}", dependencies=[Depends(require_write_token)])
+async def delete_headsup(headsup_id: str) -> JSONResponse:
+    from . import seasonal_headsup as sh
+    async with _headsup_lock():
+        c = await sh.load_config()
+        h = c.find(headsup_id)
+        if h is None:
+            raise HTTPException(status_code=404, detail="no such heads-up")
+        c.items.remove(h)
+        await sh.save_config(c)
+        st = await sh.load_state()
+        if st.pop(headsup_id, None) is not None:
+            await sh.save_state(st)
+    return JSONResponse({"ok": True})
+
+
+_TEST_HEADSUP_TS: float | None = None
+_TEST_HEADSUP_MIN_INTERVAL_S = 60.0
+
+
+@app.post("/api/alerts/headsups/{headsup_id}/test",
+          dependencies=[Depends(require_write_token)])
+async def test_headsup(headsup_id: str) -> JSONResponse:
+    """Sends this heads-up now, as it would read, through its channels.
+    One a minute (429), marked before the attempt like the other tests."""
+    from . import alerts as _alerts
+    from . import seasonal_headsup as sh
+    global _TEST_HEADSUP_TS
+    c = await sh.load_config()
+    h = c.find(headsup_id)
+    if h is None:
+        raise HTTPException(status_code=404, detail="no such heads-up")
+    now = time.monotonic()
+    if (_TEST_HEADSUP_TS is not None
+            and now - _TEST_HEADSUP_TS < _TEST_HEADSUP_MIN_INTERVAL_S):
+        raise HTTPException(status_code=429,
+                            detail="a test was just sent; wait a minute "
+                                   "before sending another")
+    _TEST_HEADSUP_TS = now
+    cfg = await _alerts.effective_config()
+    outcome: dict[str, Any] = {}
+    sent = await sh.send_test(h, cfg, int(time.time() * 1000), _alerts._deliver,
+                              outcome=outcome)
+    if not sent:
+        raise HTTPException(status_code=502, detail="the test could not be sent")
+    st = await sh.load_state()
+    return JSONResponse({"ok": True, "delivered": bool(outcome.get("delivered")),
+                         "item": sh.public_item(h, st.get(h.id))})
 
 
 @app.put("/api/alerts", dependencies=[Depends(require_write_token)])
@@ -4392,7 +2981,7 @@ async def put_alerts(body: AlertPrefsIn) -> JSONResponse:
             # stored form is comma-joined and re-split on ",", so a recipient
             # containing one would silently become two; a control char (\n)
             # would corrupt every alert send's headers.
-            if not re.fullmatch(r"[^@\s,]+@[^@\s,]+", r) or _has_ctl(r):
+            if not re.fullmatch(r"[^@\s,]+@[^@\s,]+", r) or has_ctl(r):
                 raise HTTPException(status_code=400, detail=f"invalid recipient: {r!r}")
         # Empty list clears the override → falls back to env recipients.
         fields["recipients"] = ",".join(clean) if clean else None
@@ -4402,7 +2991,7 @@ async def put_alerts(body: AlertPrefsIn) -> JSONResponse:
     for attr in ("smtp_host", "smtp_username", "smtp_from"):
         val = getattr(body, attr)
         if val is not None:
-            if _has_ctl(val):
+            if has_ctl(val):
                 raise HTTPException(status_code=400,
                                     detail=f"{attr} must not contain control characters")
             fields[attr] = val.strip() or None
@@ -4416,21 +3005,20 @@ async def put_alerts(body: AlertPrefsIn) -> JSONResponse:
 
 @app.put("/api/devices/{mac}/alert", dependencies=[Depends(require_shared_write)])
 async def put_device_alert(mac: str, body: DeviceAlertIn) -> JSONResponse:
-    from .ingest import _format_mac
     if body.monitor is not None:
-        await db.upsert_device_alert_pref(_format_mac(mac), body.monitor,
+        await db.upsert_device_alert_pref(format_mac(mac), body.monitor,
                                           body.threshold_minutes)
     elif body.threshold_minutes is not None:
         # R6: a threshold sent WITHOUT monitor used to 200 with no effect.
         # Preserve the device's current monitor state (absent row = the
         # monitored-by-default the alert monitor assumes).
         prefs = await db.get_device_alert_prefs()
-        current = prefs.get(_format_mac(mac)) or {}
+        current = prefs.get(format_mac(mac)) or {}
         await db.upsert_device_alert_pref(
-            _format_mac(mac), bool(current.get("monitor", True)),
+            format_mac(mac), bool(current.get("monitor", True)),
             body.threshold_minutes)
     if body.storm_summary is not None:
-        await db.set_device_storm_summary(_format_mac(mac), body.storm_summary)
+        await db.set_device_storm_summary(format_mac(mac), body.storm_summary)
     return JSONResponse(await _alerts_state())
 
 
@@ -4444,10 +3032,9 @@ class DeviceLocationIn(BaseModel):
 async def put_device_location(mac: str, body: DeviceLocationIn) -> JSONResponse:
     """Set a device's location (iOS per-device Location setting). Overrides the
     ingest-time default; the top-ordered device drives the forecast + sun dial."""
-    from .ingest import _format_mac
     if not (-90.0 <= body.lat <= 90.0) or not (-180.0 <= body.lon <= 180.0):
         raise HTTPException(status_code=400, detail="lat/lon out of range")
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     await db.set_device_location(norm, body.lat, body.lon, body.label,
                                  int(time.time() * 1000))
     await _logbook_changed()            # 2.7: a move is logged
@@ -4471,8 +3058,7 @@ async def put_device_name(mac: str, body: DeviceNameIn) -> JSONResponse:
     own name. Write-share tier, like the location editor: a guest with a
     write link may tidy the station list. 404 until the station has posted
     once — the override lives on the device row."""
-    from .ingest import _format_mac
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     try:
         clean = db.clean_display_name(body.name)
     except ValueError as e:
@@ -4520,8 +3106,7 @@ def _wu_station_view(norm: str, row: dict[str, Any] | None) -> dict[str, Any]:
 
 @app.get("/api/devices/{mac}/wu-station", dependencies=[Depends(require_token)])
 async def get_wu_station(mac: str) -> JSONResponse:
-    from .ingest import _format_mac
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     return JSONResponse(_wu_station_view(norm, await db.get_wu_station(norm)))
 
 
@@ -4539,7 +3124,6 @@ async def put_wu_station(mac: str, body: WUStationIn,
     a zww_ holder who could set them would redirect the owner's live feed
     to their own WU station, and the redirect would survive revoking the
     share (revocation drops the token, not wu_station_map). Owner only."""
-    from .ingest import _format_mac
     is_owner = tokens_match(_extract_bearer(authorization),
                             settings.write_tokens)
     if ((body.upload_key is not None or body.upload_enabled is not None)
@@ -4548,7 +3132,7 @@ async def put_wu_station(mac: str, body: WUStationIn,
             status_code=403,
             detail="the WU upload key and forwarding toggle are owner-only "
                    "— a write share can only set the station-ID mapping")
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     # Known devices only (same check as start_wu_import): a typo'd MAC would
     # otherwise create a wu_station_map row for a nonexistent device that
     # silently attaches to whatever registers under that MAC later.
@@ -4598,11 +3182,6 @@ class WUKeyIn(BaseModel):
     api_key: str = Field(max_length=128, pattern=r"^[A-Za-z0-9]*$")
 
 
-async def effective_wu_key() -> str | None:
-    """App-managed key over env secret — the SMTP resolution pattern."""
-    return await db.get_kv("wu_api_key") or settings.wu_api_key
-
-
 @app.get("/api/config/wu-key", dependencies=[Depends(require_token)])
 async def get_wu_key_status() -> JSONResponse:
     stored = await db.get_kv("wu_api_key")
@@ -4635,8 +3214,7 @@ async def get_insights(mac: str = Query(...)) -> JSONResponse:
     from . import insights
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
-    from .ingest import _format_mac
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     payload = await insights.assemble(norm)
     if payload["day_count"] == 0:
         # Distinguish "no data" from "flag enabled after data existed".
@@ -4654,8 +3232,7 @@ async def get_insights_daily(mac: str = Query(...),
     from . import insights
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
-    from .ingest import _format_mac
-    return JSONResponse(await insights.daily_series(_format_mac(mac), days))
+    return JSONResponse(await insights.daily_series(format_mac(mac), days))
 
 
 @app.get("/api/devices/{mac}/daily-series",
@@ -4675,8 +3252,7 @@ async def get_daily_series(
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
     from datetime import date as _date, timedelta as _td
-    from .ingest import _format_mac
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     try:
         # Default end = today in the STATION timezone (the clock that
         # names rollup days) — a UTC host is a day ahead of Phoenix for
@@ -4713,8 +3289,7 @@ async def get_climate(mac: str,
     from . import climate
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
-    from .ingest import _format_mac
-    return JSONResponse(await climate.year_summary(_format_mac(mac), year))
+    return JSONResponse(await climate.year_summary(format_mac(mac), year))
 
 
 @app.get("/api/devices/{mac}/forecast-correction",
@@ -4729,8 +3304,7 @@ async def get_forecast_correction(
     apps, never in place of it. Empty when there is not enough to learn
     from (a new server, Insights off)."""
     from . import forecast_snapshots, neighbors
-    from .ingest import _format_mac
-    m = _format_mac(mac)
+    m = format_mac(mac)
     body: dict[str, Any] = {"provider": provider,
                             "window_days": forecast_skill.CORRECTION_DAYS,
                             "leads": [], "supported": True, "reason": None,
@@ -4801,10 +3375,9 @@ async def get_forecast_accuracy(
     """
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
-    from .ingest import _format_mac
-    selected = provider or ("twc" if await effective_wu_key() else "open-meteo")
+    selected = provider or ("twc" if await integrations.effective_wu_key() else "open-meteo")
     return JSONResponse(await forecast_skill.accuracy(
-        _format_mac(mac), provider=provider or "open-meteo", days=days,
+        format_mac(mac), provider=provider or "open-meteo", days=days,
         selected=selected))
 
 
@@ -4815,8 +3388,7 @@ async def get_storms(mac: str,
     each delivered storm summary, newest first, for the Storm Report
     share card. Only storms recorded since 1.9 appear; older summaries
     live in the alert history as text."""
-    from .ingest import _format_mac
-    return JSONResponse({"storms": await db.list_storms(_format_mac(mac),
+    return JSONResponse({"storms": await db.list_storms(format_mac(mac),
                                                         limit)})
 
 
@@ -4833,13 +3405,17 @@ async def get_lightning_strikes(
     is no bearing to send. The owner gets the station's own position; a
     guest or reviewer gets only the point the station map publishes, or
     null (rings with no basemap), the same rule as the public page."""
-    from .ingest import _format_mac
     from . import lightning_map as _lm, map_beacon as _mb
-    mac = _format_mac(mac)
+    mac = format_mac(mac)
     devices = await db.list_devices()
-    station = next((d for d in devices if str(d.get("mac") or "").upper() == mac), None)
+    # format_mac on BOTH sides: it uppercases a MAC and leaves any other
+    # device key alone, so a custom id ("Yard-1") matches itself. An
+    # .upper() on the stored key alone never did (CodeRabbit, PR #152).
+    station = next((d for d in devices
+                    if format_mac(str(d.get("mac") or "")) == mac), None)
     if station is None:
         raise HTTPException(status_code=404, detail="no such device")
+    mac = station["mac"]          # the row's own key, for the queries below
     now_ms = int(time.time() * 1000)
     window_ms = hours * 3_600_000
     rows = await db.recent_strikes(mac, now_ms - window_ms, limit=_lm.QUERY_CAP)
@@ -4897,14 +3473,9 @@ async def get_watering(mac: str) -> JSONResponse:
     """Seven days of rain against estimated evapotranspiration, and the
     verdict: water, light, or skip (app/watering.py)."""
     from datetime import datetime as _dt
-    from zoneinfo import ZoneInfo
     from . import watering
-    from .ingest import _format_mac
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
-    m = _format_mac(mac)
+    tz = settings.tz
+    m = format_mac(mac)
     coords = await _device_coords(m)
     return JSONResponse(await watering.for_station(
         m, _dt.now(tz).date(), coords[0] if coords else None))
@@ -4918,8 +3489,7 @@ async def get_watering(mac: str) -> JSONResponse:
 async def _water_balance_body(mac: str, start: date | None,
                               end: date | None) -> dict[str, Any]:
     from . import daily_et
-    from .ingest import _format_mac
-    m = _format_mac(mac)
+    m = format_mac(mac)
     if not any(d.get("mac") == m for d in await db.list_devices()):
         raise HTTPException(status_code=404, detail="no such device")
     try:
@@ -4963,8 +3533,7 @@ async def get_water_balance_csv(mac: str, start: date | None = None,
 @app.get("/api/devices/{mac}/coverage", dependencies=[Depends(require_token)])
 async def get_coverage(mac: str) -> JSONResponse:
     import calendar
-    from .ingest import _format_mac
-    days, imported = await db.coverage_days(_format_mac(mac))
+    days, imported = await db.coverage_days(format_mac(mac))
     by_year: dict[int, dict[str, Any]] = {}
 
     def year(y: int) -> dict[str, Any]:
@@ -5027,8 +3596,8 @@ def _prune_sensor_health_cache() -> None:
 async def get_sensor_health(mac: str,
                             days: int = Query(30, ge=1, le=90)) -> JSONResponse:
     from .alerts import _FIELD_LABELS
-    from .ingest import _PLAUSIBLE_BANDS, _format_mac
-    m = _format_mac(mac)
+    from .ingest import _PLAUSIBLE_BANDS
+    m = format_mac(mac)
     # One window for both sides (R25-31, the 2.5 detailed review): the
     # refusals are kept per UTC day, so the accepted count starts at the
     # same UTC midnight instead of a rolling instant partway through it.
@@ -5077,8 +3646,7 @@ STORM_COMPARE_MAX_MS = 3 * 86_400_000
 async def get_storm_compare(mac: str, started_ms: int = Query(..., ge=0),
                             ended_ms: int = Query(..., ge=0)) -> JSONResponse:
     from . import storm
-    from .ingest import _format_mac
-    home = _format_mac(mac)
+    home = format_mac(mac)
     if ended_ms < started_ms:
         raise HTTPException(status_code=400, detail="the storm ends before it starts")
     if ended_ms - started_ms > STORM_COMPARE_MAX_MS:
@@ -5159,13 +3727,12 @@ async def get_neighbors(mac: str,
                         authorization: Annotated[str | None, Header()] = None) -> JSONResponse:
     """The WU stations near one of yours, nearest first."""
     from . import neighbors
-    from .ingest import _format_mac
     # A forced search spends the owner's WU quota, so only the owner's
     # token can force one; a guest or share token is served the stored
     # list (R25-13, the 2.5 detailed review).
     if refresh and not tokens_match(_extract_bearer(authorization), settings.write_tokens):
         refresh = False
-    coords = await _device_coords(_format_mac(mac))
+    coords = await _device_coords(format_mac(mac))
     body: dict[str, Any] = {"configured": bool(await neighbors.api_key()),
                             "stations": [], "error": None}
     if coords is None:
@@ -5187,8 +3754,7 @@ async def get_neighbor_check(mac: str) -> JSONResponse:
     (2.5, C3)? Only neighbour readings already stored count; nothing is
     fetched here."""
     from . import neighbors
-    from .ingest import _format_mac
-    m = _format_mac(mac)
+    m = format_mac(mac)
     return JSONResponse(await neighbors.drift(m, await _device_coords(m)))
 
 
@@ -5234,8 +3800,7 @@ async def get_changes(mac: str,
     """The weather-change timeline (2.4): when the weather TURNED over
     the last day, from this station's own readings. Highlights say how
     unusual today is; this says when it changed."""
-    from .ingest import _format_mac
-    return JSONResponse(await changes.assemble(_format_mac(mac), hours))
+    return JSONResponse(await changes.assemble(format_mac(mac), hours))
 
 
 # The most stories one request may ask for. Comfortably above the whole
@@ -5399,8 +3964,7 @@ async def run_report(body: ReportRunIn) -> JSONResponse:
             day_obj = _date.fromisoformat(body.day)
         except ValueError:
             raise HTTPException(status_code=400, detail="day is not a calendar date")
-    from .ingest import _format_mac
-    norm = _format_mac(body.mac)
+    norm = format_mac(body.mac)
     dev = next((d for d in await db.list_devices() if d["mac"] == norm), None)
     if dev is None:
         raise HTTPException(status_code=404, detail="no such device")
@@ -5441,14 +4005,10 @@ async def get_morning_preview() -> JSONResponse:
     builder the 7am job uses, so the preview is the report — this is the
     "run it now" path, and the only thing a brand-new server can show in
     the Reports pane before its first morning."""
-    from zoneinfo import ZoneInfo
 
     from . import alerts as al
     from . import reports as rp
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = settings.tz
     now_ms = int(time.time() * 1000)
     local = datetime.fromtimestamp(now_ms / 1000, tz)
     report, _stations, _rows = await al.build_morning_report(
@@ -5523,9 +4083,8 @@ async def get_stories(
                                     pressure_unit)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    from .ingest import _format_mac
     return JSONResponse(await stories.top_stories(
-        _format_mac(mac), limit=limit,
+        format_mac(mac), limit=limit,
         families=[family] if family else None, min_score=min_score,
         units=units))
 
@@ -5544,8 +4103,7 @@ async def get_noaa_report(
     from . import climate
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
-    from .ingest import _format_mac
-    norm = _format_mac(mac)
+    norm = format_mac(mac)
     dev = next((d for d in await db.list_devices() if d["mac"] == norm), None)
     name = (dev or {}).get("name") or norm
     if month is not None:
@@ -5562,8 +4120,7 @@ async def rebuild_insights(mac: str | None = Query(None)) -> JSONResponse:
     from . import insights
     if not settings.insights:
         raise HTTPException(status_code=404, detail="insights not enabled")
-    from .ingest import _format_mac
-    return JSONResponse(await insights.rebuild(_format_mac(mac) if mac else None))
+    return JSONResponse(await insights.rebuild(format_mac(mac) if mac else None))
 
 
 class WUImportIn(BaseModel):
@@ -5592,8 +4149,7 @@ async def start_wu_import(body: WUImportIn) -> JSONResponse:
     time; poll GET /api/import/wu/status. dry_run counts without inserting."""
     from datetime import date as _date
     from . import wu_import
-    from .ingest import _format_mac
-    mac = _format_mac(body.mac)
+    mac = format_mac(body.mac)
     if not any(d["mac"] == mac for d in await db.list_devices()):
         raise HTTPException(status_code=404, detail=f"unknown device {mac}")
     assoc = await db.get_wu_station(mac)
@@ -5610,7 +4166,7 @@ async def start_wu_import(body: WUImportIn) -> JSONResponse:
         raise HTTPException(status_code=400, detail=f"bad date: {e}")
     if start > end:
         raise HTTPException(status_code=400, detail="start_date is after end_date")
-    api_key = body.api_key or await effective_wu_key()
+    api_key = body.api_key or await integrations.effective_wu_key()
     if not api_key:
         raise HTTPException(status_code=400,
                             detail="no api_key given and no server-stored WU "
@@ -5641,6 +4197,9 @@ class ArchiveImportIn(BaseModel):
     time_format: str = Field(default="", max_length=64)
     units: str = Field(default="us", pattern="^(us|metric|metricwx)$")
     dry_run: bool = False
+    # 2.9: clear what this station has stored between the file's first
+    # and last timestamp, and put the file there (archive_import.run_import).
+    replace: bool = False
 
 
 @app.post("/api/import/csv", dependencies=[Depends(require_write_token)])
@@ -5655,9 +4214,8 @@ async def start_csv_import(body: ArchiveImportIn) -> JSONResponse:
     history comes through the WeeWX door, which streams to disk.
     """
     from . import archive_import
-    from .ingest import _format_mac
     global _ARCHIVE_IMPORT_TASK
-    mac = _format_mac(body.mac)
+    mac = format_mac(body.mac)
     if not any(d["mac"] == mac for d in await db.list_devices()):
         raise HTTPException(status_code=404, detail=f"unknown device {mac}")
     if not archive_import.reserve():
@@ -5689,11 +4247,16 @@ async def start_csv_import(body: ArchiveImportIn) -> JSONResponse:
         # Refused or failed before the task took the slot over.
         archive_import.release()
         raise
+    job = archive_import.announce(mac, kind="csv", dry_run=body.dry_run,
+                                  replace=body.replace)
     _ARCHIVE_IMPORT_TASK = asyncio.create_task(
         archive_import.run_import(mac, rows, kind="csv",
-                                  dry_run=body.dry_run, ordered=False))
+                                  dry_run=body.dry_run, ordered=False,
+                                  replace=body.replace,
+                                  us_units=body.units == "us", job=job))
     return JSONResponse({"ok": True, "mac": mac, "kind": "csv",
-                         "dry_run": body.dry_run})
+                         "dry_run": body.dry_run, "replace": body.replace,
+                         "job": job})
 
 
 def _limits_weewx_max() -> int:
@@ -5715,6 +4278,12 @@ async def csv_import_fields() -> JSONResponse:
         # 2.5: POST /api/import/csv/file takes the file itself, streamed,
         # up to this many bytes; the JSON door stays for older apps.
         "file_door_max_bytes": _limits_weewx_max(),
+        # 2.9: both CSV doors take `replace`, and the job's status carries
+        # first_ms/last_ms, in_span (a dry run), replaced, and the
+        # celsius_suspected warning with temp_lo/temp_hi.
+        # Every CSV door's answer names its `job`, and so does the
+        # status: act only on the status of the job you started.
+        "replace": True,
         "note": ("Map each column to one reading, or leave it out. The time "
                  "column is separate; an epoch needs no format, anything "
                  "else needs a strptime pattern and is read in the "
@@ -5796,6 +4365,7 @@ async def start_csv_file_import(
     time_format: str = "",
     units: str = "us",
     dry_run: bool = False,
+    replace: bool = False,
 ) -> JSONResponse:
     """A CSV import from the raw request body, streamed to disk (2.5, a 2.4
     review follow-up). The JSON door holds up to 16 MiB of text in memory
@@ -5804,9 +4374,8 @@ async def start_csv_file_import(
     it, so a decade of spreadsheet never sits in memory. `mapping` is the
     column → field object as JSON, the same shape the JSON door takes."""
     from . import archive_import
-    from .ingest import _format_mac
     global _ARCHIVE_IMPORT_TASK
-    formatted = _format_mac(mac)
+    formatted = format_mac(mac)
     if not any(d["mac"] == formatted for d in await db.list_devices()):
         raise HTTPException(status_code=404, detail=f"unknown device {formatted}")
     if not archive_import.reserve():
@@ -5858,6 +4427,8 @@ async def start_csv_file_import(
             tmp.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail=problem)
 
+        job = archive_import.new_job_id()
+
         async def _run() -> None:
             try:
                 rows = archive_import.csv_file_rows(
@@ -5865,7 +4436,9 @@ async def start_csv_file_import(
                     time_column=time_column, time_format=time_format)
                 await archive_import.run_import(formatted, rows, kind="csv",
                                                 dry_run=dry_run, ordered=False,
-                                                spill_dir=str(tmp.parent))
+                                                spill_dir=str(tmp.parent),
+                                                replace=replace,
+                                                us_units=units == "us", job=job)
             finally:
                 tmp.unlink(missing_ok=True)
 
@@ -5873,9 +4446,12 @@ async def start_csv_file_import(
         # Refused or failed before the task took the slot over.
         archive_import.release()
         raise
+    archive_import.announce(formatted, kind="csv", dry_run=dry_run, replace=replace,
+                            job=job)
     _ARCHIVE_IMPORT_TASK = asyncio.create_task(_run())
     return JSONResponse({"ok": True, "mac": formatted, "kind": "csv",
-                         "dry_run": dry_run, "columns": len(header)})
+                         "dry_run": dry_run, "replace": replace, "job": job,
+                         "columns": len(header)})
 
 
 @app.post("/api/import/weewx", dependencies=[Depends(require_write_token)])
@@ -5892,9 +4468,8 @@ async def start_weewx_import(
     ASGI layer and by free disk here (R24-02).
     """
     from . import archive_import
-    from .ingest import _format_mac
     global _ARCHIVE_IMPORT_TASK
-    formatted = _format_mac(mac)
+    formatted = format_mac(mac)
     if not any(d["mac"] == formatted for d in await db.list_devices()):
         raise HTTPException(status_code=404, detail=f"unknown device {formatted}")
     if not archive_import.reserve():
@@ -5914,11 +4489,13 @@ async def start_weewx_import(
             tmp.unlink(missing_ok=True)
             raise
 
+        job = archive_import.new_job_id()
+
         async def _run() -> None:
             try:
                 await archive_import.run_import(
                     formatted, archive_import.read_weewx(str(tmp)),
-                    kind="weewx", dry_run=dry_run)
+                    kind="weewx", dry_run=dry_run, job=job)
             finally:
                 tmp.unlink(missing_ok=True)
 
@@ -5926,9 +4503,10 @@ async def start_weewx_import(
         # Refused or failed before the task took the slot over.
         archive_import.release()
         raise
+    archive_import.announce(formatted, kind="weewx", dry_run=dry_run, job=job)
     _ARCHIVE_IMPORT_TASK = asyncio.create_task(_run())
     return JSONResponse({"ok": True, "mac": formatted, "kind": "weewx",
-                         "dry_run": dry_run, **summary})
+                         "dry_run": dry_run, "job": job, **summary})
 
 
 @app.get("/api/import/archive/status", dependencies=[Depends(require_token)])
@@ -6123,7 +4701,6 @@ async def push_test(body: PushTestIn | None = None) -> JSONResponse:
     return JSONResponse(out)
 
 
-
 class PushRegisterIn(BaseModel):
     # Real APNs tokens are 64 hex chars and FCM registration tokens are
     # printable ASCII (base64url + ':') — but neither is multi-KB or carries
@@ -6233,8 +4810,7 @@ async def live_activity_token_register(body: LiveActivityTokenIn) -> JSONRespons
     env = body.env if body.env in ("sandbox", "production") else None
     mac = None
     if body.kind == "update" and body.mac:
-        from .ingest import _format_mac
-        mac = _format_mac(body.mac)
+        mac = format_mac(body.mac)
     await db.register_live_activity_token(body.token, body.kind, env,
                                           activity=activity, mac=mac)
     return JSONResponse({"ok": True})
@@ -6347,11 +4923,12 @@ async def sharing_put(target: str, body: SharePut) -> JSONResponse:
             else:
                 cfg.pop(f, None)
     if body.mac is not None:
-        from .ingest import _format_mac
         if body.mac.strip():
-            norm = _format_mac(body.mac)
+            norm = format_mac(body.mac)
+            # Both sides through format_mac, and the matched row's own
+            # key is what is saved (see get_lightning_strikes).
             device = next((d for d in await db.list_devices()
-                           if str(d.get("mac") or "").upper() == norm), None)
+                           if format_mac(str(d.get("mac") or "")) == norm), None)
             if device is None:
                 raise HTTPException(status_code=400,
                                     detail=f"{norm} is not a station this server knows")
@@ -6359,7 +4936,7 @@ async def sharing_put(target: str, body: SharePut) -> JSONResponse:
                 raise HTTPException(status_code=400,
                                     detail="an air monitor's readings are not outdoor "
                                            "weather; pick a weather station")
-            cfg["mac"] = norm
+            cfg["mac"] = device["mac"]
         else:
             cfg.pop("mac", None)
     if body.interval_min is not None:
@@ -6586,6 +5163,32 @@ class AlertRuleIn(BaseModel):
     severity: str = "minor"           # minor | standard | major | urgent (major 1.9)
     # 2.3: a line the owner types, appended to the push ("Park the 115H").
     note: str | None = Field(default=None, max_length=400)
+    # 2.9: a season, two "MM-DD" days that repeat every year (inclusive,
+    # the server's local day). Both or neither; neither = all year.
+    season_start: str | None = Field(default=None, max_length=5)
+    season_end: str | None = Field(default=None, max_length=5)
+
+
+def _rule_season(start: str | None, end: str | None) -> tuple[str | None, str | None] | None:
+    """The season a rule body asks for. None = the body does not mention
+    one; (None, None) = all year (both sent empty); otherwise two valid
+    days. Half a season, or a day that is not on the calendar, is a 400:
+    storing it as "all year" would make a rule loud that was meant quiet."""
+    from . import rule_season
+    if start is None and end is None:
+        return None
+    # Both EMPTY, not one empty and one missing: half a pair is the 400
+    # below, never "all year" (CodeRabbit, PR #173: a PATCH carrying only
+    # season_start "" cleared an April to October rule).
+    if start == "" and end == "":
+        return (None, None)
+    s, e = rule_season.clean_day(start), rule_season.clean_day(end)
+    if s is None or e is None:
+        raise HTTPException(
+            status_code=400,
+            detail="a season needs season_start and season_end as MM-DD "
+                   "(both empty for all year)")
+    return (s, e)
 
 
 @app.get("/api/alerts/rules", dependencies=[Depends(require_token)])
@@ -6596,7 +5199,6 @@ async def list_rules() -> JSONResponse:
 @app.post("/api/alerts/rules", dependencies=[Depends(require_shared_write)])
 async def create_rule(body: AlertRuleIn) -> JSONResponse:
     from .alerts import THRESHOLD_FIELDS, THRESHOLD_COMPARATORS
-    from .ingest import _format_mac
     if body.field not in THRESHOLD_FIELDS:
         raise HTTPException(status_code=400,
                             detail=f"unknown field {body.field!r}; allowed: {sorted(THRESHOLD_FIELDS)}")
@@ -6617,10 +5219,13 @@ async def create_rule(body: AlertRuleIn) -> JSONResponse:
         raise HTTPException(status_code=400,
                             detail=f"severity must be one of {list(RULE_SEVERITIES)}")
     from .alerts import clean_rule_note
-    mac = _format_mac(body.target_mac) if body.target_mac else None
+    mac = format_mac(body.target_mac) if body.target_mac else None
+    season = _rule_season(body.season_start, body.season_end) or (None, None)
     rule = await db.create_alert_rule(mac, body.field, body.comparator,
                                       body.threshold, severity=body.severity,
-                                      note=clean_rule_note(body.note))
+                                      note=clean_rule_note(body.note),
+                                      season_start=season[0],
+                                      season_end=season[1])
     return JSONResponse(rule)
 
 
@@ -6633,6 +5238,10 @@ class AlertRulePatch(BaseModel):
     target_mac: str | None = None
     severity: str | None = None       # minor | standard | major | urgent (major 1.9)
     note: str | None = Field(default=None, max_length=400)   # "" clears (2.3)
+    # 2.9: send both to set a season, both "" for all year, neither to
+    # leave it alone.
+    season_start: str | None = Field(default=None, max_length=5)
+    season_end: str | None = Field(default=None, max_length=5)
 
 
 @app.get("/api/alerts/rules/overlaps", dependencies=[Depends(require_token)])
@@ -6647,7 +5256,6 @@ async def get_rule_overlaps() -> JSONResponse:
 @app.patch("/api/alerts/rules/{rule_id}", dependencies=[Depends(require_shared_write)])
 async def patch_rule(rule_id: int, body: AlertRulePatch) -> JSONResponse:
     import math
-    from .ingest import _format_mac
     if body.threshold is not None and not math.isfinite(body.threshold):
         raise HTTPException(status_code=400, detail="threshold must be finite")
     if body.severity is not None:
@@ -6655,8 +5263,9 @@ async def patch_rule(rule_id: int, body: AlertRulePatch) -> JSONResponse:
         if body.severity not in RULE_SEVERITIES:
             raise HTTPException(status_code=400,
                                 detail=f"severity must be one of {list(RULE_SEVERITIES)}")
+    season = _rule_season(body.season_start, body.season_end)
     set_target = body.target_mac is not None
-    tgt = (_format_mac(body.target_mac)
+    tgt = (format_mac(body.target_mac)
            if set_target and body.target_mac != "" else None)
     from .alerts import clean_rule_note
     rule = await db.update_alert_rule(rule_id, enabled=body.enabled,
@@ -6664,7 +5273,8 @@ async def patch_rule(rule_id: int, body: AlertRulePatch) -> JSONResponse:
                                       target_mac=tgt, set_target=set_target,
                                       severity=body.severity,
                                       note=clean_rule_note(body.note),
-                                      set_note=body.note is not None)
+                                      set_note=body.note is not None,
+                                      season=season)
     if rule is None:
         raise HTTPException(status_code=404, detail="rule not found")
     return JSONResponse(rule)
@@ -6682,8 +5292,7 @@ async def delete_device(mac: str) -> JSONResponse:
     """Remove a device + all its observations + alert state. Useful after
     retiring a source (e.g. you stopped polling a cloud feed) so a stale
     device doesn't sit on the dashboard. Returns a count summary."""
-    from .ingest import _format_mac
-    m = _format_mac(mac)
+    m = format_mac(mac)
     counts = await db.delete_device(m)
     if counts["devices"] == 0:
         raise HTTPException(status_code=404, detail="device not found")
@@ -6692,72 +5301,12 @@ async def delete_device(mac: str) -> JSONResponse:
     _ARRIVAL_CACHE.pop(m, None)
     for key in [k for k in _SENSOR_HEALTH_CACHE if k[0] == m]:
         _SENSOR_HEALTH_CACHE.pop(key, None)
-    _RECORDS_CACHE.pop(m, None)
+    readings.forget_records(m)
     # And the older per-station caches (Greptile, PR #50): a MAC re-added
     # before they expired showed the deleted station's count and rain. The
     # db-side rain caches are evicted by db.delete_device itself (2.6).
-    _OBS_COUNT_CACHE.pop(m, None)
-    return JSONResponse({"ok": True, "deleted_mac": _format_mac(mac), **counts})
-
-
-async def _fill_rain_periods(mac: str, obs: dict[str, Any]) -> None:
-    """Rain rollup enrichment: fill period totals the source doesn't post.
-    SDR posts only yearlyrainin (2.3: the day, week, month and year are
-    read from daily_rollups when the ledger can answer them, the counter
-    differenced at the boundary otherwise — see db.rain_rollups), the
-    Tempest posts only hourly+daily (summed per-day, rain_rollups tier 3 —
-    before that tier, the old yearlyrainin-only gate here meant a Tempest
-    dashboard simply had no week/month/year). AWN-sourced rows ship every
-    bucket pre-computed and the fill-only-None leaves them untouched. Gated
-    on SOME rain counter being present: a station with no rain sensor at
-    all must stay absent everywhere, not gain zeros. Shared by /current and
-    the public dashboard's rain-periods board."""
-    has_rain_counter = any(obs.get(k) is not None for k in
-                           ("yearlyrainin", "monthlyrainin", "dailyrainin"))
-    if not has_rain_counter or not any(
-        obs.get(k) is None for k in
-        ("dailyrainin", "hourlyrainin", "weeklyrainin", "monthlyrainin",
-         "yearlyrainin")
-    ):
-        return
-    # A source that posts ONLY a yearly counter — no daily, no monthly — is
-    # an SDR/LilyGO sensor, and that counter is the sensor's LIFETIME total
-    # (a WH24 read 18.47" in a 1.6" year). Decided before the fill below
-    # adds the buckets the source lacks. Every other shape (AWN, Davis,
-    # Ecowitt, Tempest) posts a yearly that resets on Jan 1 or none at all.
-    lifetime_counter = (obs.get("yearlyrainin") is not None
-                        and obs.get("monthlyrainin") is None
-                        and obs.get("dailyrainin") is None)
-    try:
-        rollups = await db.rain_rollups(mac, settings.timezone)
-    except Exception as e:
-        log.warning("rain_rollups failed for %s: %s", mac, e)
-        rollups = {}
-    for k, v in (("dailyrainin",   rollups.get("daily_in")),
-                  ("hourlyrainin",  rollups.get("hourly_in")),
-                  ("weeklyrainin",  rollups.get("weekly_in")),
-                  ("monthlyrainin", rollups.get("monthly_in")),
-                  ("yearlyrainin",  rollups.get("yearly_in"))):
-        if obs.get(k) is None and v is not None:
-            obs[k] = v
-    # Lifetime counter: the YEAR bucket becomes the counter differenced
-    # against Jan 1 (or the first reading on file), and the raw counter
-    # moves to `totalrainin` — Ambient's own name for a lifetime total —
-    # so nothing is lost and a reader can tell the two apart. Read-side
-    # only: the 2026-08-11 ingest offset rewrote stored history and broke
-    # rollups and records; this touches the served dict and nothing else.
-    if lifetime_counter and rollups.get("yearly_in") is not None:
-        obs["totalrainin"] = obs["yearlyrainin"]
-        obs["yearlyrainin"] = rollups["yearly_in"]
-
-
-def _strip_observation_pii(obs: dict[str, Any]) -> dict[str, Any]:
-    """The reading for a read-only token. `_source` is the poster's own
-    payload kept verbatim, and for a cloud-polled station (Tempest,
-    AirGradient) it carries the station's name and exact coordinates —
-    the fields _strip_device_pii hides on /api/devices. The apps never
-    read it; it exists for the owner's debugging (CodeRabbit, PR #36)."""
-    return {k: v for k, v in obs.items() if k != "_source"}
+    readings.forget_counts(m)
+    return JSONResponse({"ok": True, "deleted_mac": format_mac(mac), **counts})
 
 
 @app.get("/api/devices/{mac}/current", dependencies=[Depends(require_token)])
@@ -6768,14 +5317,13 @@ async def get_current(
     # Read-side MAC normalization: storage keys are the uppercase colonized
     # form. Write endpoints already normalize; without the same here a
     # lowercase/compact MAC from a script 404s while the uppercase works.
-    from .ingest import _format_mac
-    mac = _format_mac(mac)
+    mac = format_mac(mac)
     obs = await db.latest_observation(mac)
     if not obs:
         raise HTTPException(status_code=404, detail="no data for device")
-    await _fill_rain_periods(mac, obs)
+    await readings.fill_rain_periods(mac, obs)
     if _is_limited_read(authorization):
-        obs = _strip_observation_pii(obs)
+        obs = readings.strip_observation_pii(obs)
     return JSONResponse(obs)
 
 
@@ -6795,8 +5343,7 @@ async def get_calibration(mac: str) -> JSONResponse:
     fields can be corrected or by how much.
     """
     from . import calibration as _cal
-    from .ingest import _format_mac
-    formatted = _format_mac(mac)
+    formatted = format_mac(mac)
     table = await db.get_calibration(formatted)
     return JSONResponse({
         "mac": formatted,
@@ -6817,8 +5364,7 @@ async def get_calibration(mac: str) -> JSONResponse:
          dependencies=[Depends(require_write_token)])
 async def put_calibration(mac: str, body: CalibrationIn) -> JSONResponse:
     from . import calibration as _cal
-    from .ingest import _format_mac
-    formatted = _format_mac(mac)
+    formatted = format_mac(mac)
     # A field nobody can correct, or a correction out of bounds, is a 400
     # rather than a silent drop: a typo that quietly does nothing is
     # worse than one that says so.
@@ -6874,8 +5420,7 @@ class LogbookEntryPatch(BaseModel):
 
 async def _logbook_station(mac: str) -> str:
     from . import logbook
-    from .ingest import _format_mac
-    m = _format_mac(mac)
+    m = format_mac(mac)
     if not await logbook.device_known(m):
         raise HTTPException(status_code=404, detail="no such device")
     return m
@@ -7005,8 +5550,7 @@ async def get_derived(mac: str) -> JSONResponse:
     the WMO pressure tendency, and what the barometer thinks (Zambretti).
     Fields appear only when their inputs exist — absent is not zero."""
     from . import derived
-    from .ingest import _format_mac
-    mac = _format_mac(mac)
+    mac = format_mac(mac)
     obs = await db.latest_observation(mac)
     if not obs:
         raise HTTPException(status_code=404, detail="no data for device")
@@ -7096,7 +5640,6 @@ async def get_derived(mac: str) -> JSONResponse:
 async def _accumulated_today(mac: str, obs: dict[str, Any],
                              out: dict[str, Any]) -> None:
     from datetime import datetime as _dt
-    from zoneinfo import ZoneInfo
     # Bound HERE, like get_derived binds it: this function is module
     # level and never had it, so the first reference raised NameError,
     # the caller's except swallowed it, and windRunMiToday, chillHours-
@@ -7105,10 +5648,7 @@ async def _accumulated_today(mac: str, obs: dict[str, Any],
     # only checked that keys were ABSENT for a station without the
     # sensor, which a broken function also satisfies (CodeRabbit, PR #40).
     from . import derived
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = timezone.utc
+    tz = settings.tz
     now_ms = int(time.time() * 1000)
     local = _dt.fromtimestamp(now_ms / 1000, tz)
     midnight = int(local.replace(hour=0, minute=0, second=0,
@@ -7204,8 +5744,7 @@ async def export_csv(mac: str, start_ms: int | None = None,
     baseline: every stored column for a station over a date range,
     streamed so a decade of rows never has to fit in memory. Defaults to
     the last 30 days; empty cells are empty, never zero."""
-    from .ingest import _format_mac
-    mac_n = _format_mac(mac)
+    mac_n = format_mac(mac)
     now_ms = int(time.time() * 1000)
     end = int(end_ms) if end_ms is not None else now_ms
     start = int(start_ms) if start_ms is not None else end - 30 * 86_400_000
@@ -7261,8 +5800,7 @@ async def get_history(
     # month's end to page through imported archives.
     end_ms: int | None = Query(None, ge=0),
 ) -> JSONResponse:
-    from .ingest import _format_mac
-    mac = _format_mac(mac)              # read-side key normalization
+    mac = format_mac(mac)              # read-side key normalization
     end = end_ms if end_ms is not None else int(time.time() * 1000)
     start = end - hours * 3600 * 1000
     rows = await db.history(mac, start, end, limit=limit)
@@ -7364,7 +5902,7 @@ def _city_label(station: dict[str, Any] | None) -> str | None:
 # Serializes PUT /api/map (R23): the handler reads the config, awaits
 # the device list, then writes the whole dict back, so two overlapping
 # partial updates lost whichever field the earlier one set. Lazy, and
-# reset per test, like _PUBLIC_DASH_LOCK.
+# reset per test, like the public dashboard's build lock.
 _MAP_CFG_LOCK: asyncio.Lock | None = None
 
 
@@ -7379,7 +5917,6 @@ async def put_map_share(body: MapSharePut) -> JSONResponse:
 
 async def _put_map_share_locked(body: MapSharePut) -> JSONResponse:
     from . import map_beacon as mb
-    from .ingest import _format_mac
     cfg = await mb.get_config()
     was_on = bool(cfg.get("enabled"))
     devices = await db.list_devices()
@@ -7393,7 +5930,7 @@ async def _put_map_share_locked(body: MapSharePut) -> JSONResponse:
     if body.enabled is not None:
         cfg["enabled"] = bool(body.enabled)
     if body.mac is not None:
-        cfg["mac"] = _format_mac(body.mac) if body.mac.strip() else None
+        cfg["mac"] = format_mac(body.mac) if body.mac.strip() else None
     if body.name_visible is not None:
         cfg["name_visible"] = bool(body.name_visible)
     if body.location_precision is not None:
@@ -7407,8 +5944,7 @@ async def _put_map_share_locked(body: MapSharePut) -> JSONResponse:
                             detail="custom_lat and custom_lon go together")
     if body.custom_lat is not None:
         from .share_targets import _coords
-        station = next((d for d in devices
-                        if d.get("mac") == mb.effective_mac(cfg, devices)), None)
+        station = mb.shared_device(cfg, devices)
         true = _coords(station) if station else None
         if true is None:
             raise HTTPException(status_code=400,
@@ -7514,8 +6050,7 @@ async def get_highlights(mac: str) -> JSONResponse:
     THIS station, ranked against its own daily rollups for the same time
     of year. Empty (never invented) under two years of record."""
     from . import highlights
-    from .ingest import _format_mac
-    return JSONResponse(await highlights.assemble(_format_mac(mac)))
+    return JSONResponse(await highlights.assemble(format_mac(mac)))
 
 
 @app.get("/api/devices/{mac}/normals", dependencies=[Depends(require_token)])
@@ -7527,8 +6062,7 @@ async def get_normals(mac: str) -> JSONResponse:
     city-level — same exposure class as the public location label), never
     the device's coordinates."""
     from . import normals
-    from .ingest import _format_mac
-    mac = _format_mac(mac)
+    mac = format_mac(mac)
     for d in await db.list_devices():
         if d["mac"] != mac:
             continue
@@ -7553,8 +6087,7 @@ async def get_summary(
     # client that wants real resolution should use /history's buckets.
     points: int | None = Query(None, ge=2, le=200),
 ) -> JSONResponse:
-    from .ingest import _format_mac
-    mac = _format_mac(mac)              # read-side key normalization
+    mac = format_mac(mac)              # read-side key normalization
     end = int(time.time() * 1000)
     start = end - hours * 3600 * 1000
     try:
@@ -7566,112 +6099,18 @@ async def get_summary(
     return JSONResponse(agg)
 
 
-# Records are expensive (all-time window scans the full per-mac history) and
-# barely change minute-to-minute, so cache per-mac for a while. Shared by the
-# API endpoint and the public dashboard.
-_RECORDS_CACHE: dict[str, tuple[float, dict]] = {}
-_RECORDS_TTL_S = 900  # 15 min
-_RECORDS_MAX_ENTRIES = 64          # far above any real device count
-_RECORDS_LOCKS: dict[str, "asyncio.Lock"] = {}
-# Strong refs to in-flight background warms (see _records_cached_or_warm).
-_WARM_TASKS: set = set()
-
-
-async def _warm_records(mac: str) -> dict:
-    """Compute records for a device + refresh the cache.
-
-    Serialized per MAC: the all-time window scans the full per-mac history, so
-    a second caller must WAIT for the in-flight compute, not race it. The old
-    dedupe short-circuited to `{}` when a warm was already running, which
-    handed concurrent clients a 200 with an empty body (blank Records screen)
-    whenever the status page had kicked off a background warm.
-    """
-    lock = _RECORDS_LOCKS.setdefault(mac, asyncio.Lock())
-    async with lock:
-        # A caller that queued behind the compute gets its fresh result.
-        hit = _RECORDS_CACHE.get(mac)
-        if hit and time.time() - hit[0] < _RECORDS_TTL_S:
-            return hit[1]
-        token = db.cache_token()
-        data = await db.records(mac, settings.timezone)
-        if db.cache_token_current(token):
-            _RECORDS_CACHE[mac] = (time.time(), data)
-            _prune_records_cache()
-        return data
-
-
-def _prune_records_cache() -> None:
-    """Drop expired entries and bound the cache.
-
-    `mac` is an unvalidated path param, so without this a token holder could
-    request unlimited distinct MACs and each would leave a permanent entry
-    (db.records happily returns an empty skeleton for an unknown device).
-    """
-    def _drop_lock(key: str) -> None:
-        # Never evict a HELD lock: dropping it lets the next caller build a fresh
-        # one and run a second concurrent compute for the same MAC, defeating the
-        # serialization the lock exists for.
-        lk = _RECORDS_LOCKS.get(key)
-        if lk is not None and not lk.locked():
-            del _RECORDS_LOCKS[key]
-
-    now = time.time()
-    for k, (ts, _) in list(_RECORDS_CACHE.items()):
-        if now - ts >= _RECORDS_TTL_S:
-            del _RECORDS_CACHE[k]
-            _drop_lock(k)
-    while len(_RECORDS_CACHE) > _RECORDS_MAX_ENTRIES:      # oldest-first
-        oldest = min(_RECORDS_CACHE, key=lambda k: _RECORDS_CACHE[k][0])
-        del _RECORDS_CACHE[oldest]
-        _drop_lock(oldest)
-
-
-async def _cached_records(mac: str) -> dict:
-    """Fresh cached records, else compute synchronously. Used by the API
-    endpoint (authenticated, infrequent — OK to wait for a cold compute)."""
-    hit = _RECORDS_CACHE.get(mac)
-    if hit and time.time() - hit[0] < _RECORDS_TTL_S:
-        return hit[1]
-    return await _warm_records(mac)
-
-
-def _records_cached_or_warm(mac: str) -> dict | None:
-    """NON-blocking: fresh cached records, else spawn a background warm and
-    return None. Keeps the status-page render off the full-history scan."""
-    hit = _RECORDS_CACHE.get(mac)
-    if hit and time.time() - hit[0] < _RECORDS_TTL_S:
-        return hit[1]
-    lock = _RECORDS_LOCKS.get(mac)
-    if lock is None or not lock.locked():
-        # Hold a strong reference: a bare create_task can be garbage-collected
-        # mid-flight, and without a done-callback any failure (e.g. "database
-        # is locked" during maintenance) surfaces only as a GC-time warning and
-        # the records strip silently never appears.
-        t = asyncio.create_task(_warm_records(mac))
-        _WARM_TASKS.add(t)
-        t.add_done_callback(_warm_task_done)
-    return None
-
-
-def _warm_task_done(t: "asyncio.Task") -> None:
-    _WARM_TASKS.discard(t)
-    if not t.cancelled() and t.exception() is not None:
-        log.warning("records warm failed: %s", t.exception())
-
-
 @app.get("/api/devices/{mac}/records", dependencies=[Depends(require_token)])
 async def get_records(mac: str) -> JSONResponse:
     """All-time / yearly / monthly / today highs & lows per metric, with the
     local time each record was set. Cached 15 min per device."""
-    from .ingest import _format_mac
-    mac = _format_mac(mac)              # read-side key normalization
+    mac = format_mac(mac)              # read-side key normalization
     # 404 unknown MACs: db.records() returns an empty skeleton for any string,
     # so without this each bogus MAC burned 40 aggregate queries and left a
     # permanent cache entry.
     known = {d["mac"] for d in await db.list_devices()}
     if mac not in known:
         raise HTTPException(status_code=404, detail="unknown device")
-    return JSONResponse(await _cached_records(mac))
+    return JSONResponse(await readings._cached_records(mac))
 
 
 @app.get("/api/captures/{slug}", dependencies=[Depends(require_write_token)])
@@ -7720,18 +6159,20 @@ async def get_captures(slug: str, tail: int = Query(50, ge=1, le=10_000)) -> JSO
 @app.get("/api/forecast/hourly", dependencies=[Depends(require_token)])
 async def get_forecast_hourly(
     mac: str | None = None,
-    hours: int = Query(48, ge=1, le=72),
+    hours: int = Query(48, ge=1, le=168),
 ) -> JSONResponse:
     """The next hours of Open-Meteo's hourly model at a station, in the
     station's own units and keyed by its own field names, for the charts'
-    dashed continuation (2.6). `mac` picks the station; without it the
-    server's forecast location, then the first located station. Answers
-    no coordinates (the times and values only), so a guest can draw it."""
+    dashed continuation (2.6) and, since 2.9, the forecast strip's hours
+    per day (up to a week; `precipProbability`, `weatherCode`,
+    `windDirection` and `isDay` ride along for it). `mac` picks the station; without
+    it the server's forecast location, then the first located station.
+    Answers no coordinates (the times and values only), so a guest can
+    draw it."""
     from . import forecast_hourly
     coords: tuple[float, float] | None = None
     if mac:
-        from .ingest import _format_mac
-        coords = await _device_coords(_format_mac(mac))
+        coords = await _device_coords(format_mac(mac))
         if coords is None:
             raise HTTPException(status_code=404, detail="that station has no location")
     elif settings.forecast_lat is not None and settings.forecast_lon is not None:
@@ -7759,7 +6200,6 @@ async def get_sunset_outlook(
     app's dashboard passes the station it is showing), else at the server's
     forecast station. `outlook` is null when there is no cloud forecast to
     judge by (absent, never a zero)."""
-    from zoneinfo import ZoneInfo
     from . import forecast_snapshots as fs
     from . import sunset as ss
     if lat is not None and lon is not None:
@@ -7771,10 +6211,7 @@ async def get_sunset_outlook(
         coords = (settings.forecast_lat, settings.forecast_lon)
     if coords is None:
         return JSONResponse({"outlook": None})
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = settings.tz
     sets = ss.next_sunset(coords[0], coords[1], datetime.now(tz), tz)
     if sets is None:
         return JSONResponse({"outlook": None})
@@ -7841,17 +6278,16 @@ async def get_forecast(
     fallback_reason: str | None = None
     if source == "twc":
         from . import forecast_twc
-        wu_key = await effective_wu_key()
+        wu_key = await integrations.effective_wu_key()
         if wu_key:
             try:
                 return JSONResponse(await forecast_twc.fetch(
                     flat, flon, wu_key))
-            except Exception as e:
+            except Exception:
                 # Dead key (WU deactivates them when a station stops
                 # uploading), WU outage, transform surprise — all routine.
-                # Never log the exception repr: the key rides the URL.
-                log.warning("TWC forecast failed (%s); falling back to "
-                            "Open-Meteo", type(e).__name__)
+                # forecast_twc.fetch logs the failure once, where the key's
+                # rest starts, whichever caller hit it (CodeRabbit, PR #178).
                 fallback_from = "twc"
                 fallback_reason = "failed"
         else:
@@ -7890,3 +6326,29 @@ async def get_forecast(
     except ValueError:
         log.warning("forecast upstream returned non-JSON")
         raise HTTPException(status_code=502, detail="forecast upstream unavailable")
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _DB_BACKUP_JOB, _DB_BACKUP_TASK
+    global _STORAGE_JOB, _STORAGE_TASK, _STORAGE_EPOCH, _MAP_CFG_LOCK
+    global _TEST_PUSH_TS, _TEST_ALERT_TS, _ARCHIVE_IMPORT_TASK
+    global _TEST_HEADSUP_TS
+    _TEST_HEADSUP_TS = None       # 2.9 heads-up test throttle
+    _SHARE_TEST_LAST.clear()
+    _ARRIVAL_CACHE.clear()
+    _SENSOR_HEALTH_CACHE.clear()
+    _DB_BACKUP_JOB = {"state": "idle"}
+    _DB_BACKUP_TASK = None
+    _STORAGE_JOB = {"state": "idle"}      # 2.0 /api/storage job
+    _STORAGE_TASK = None
+    _STORAGE_EPOCH = 0
+    _DB_BUSY_LOG_TS.clear()       # 2.0 503 handler's log throttle
+    _MAP_CFG_LOCK = None          # 2.3 PUT /api/map (rebound per loop)
+    # 2.4 (D6): the test-push and test-email throttles. One test's send
+    # must not 429 the next one's.
+    _TEST_PUSH_TS = None
+    _TEST_ALERT_TS = None
+    _ARCHIVE_IMPORT_TASK = None

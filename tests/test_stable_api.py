@@ -315,6 +315,10 @@ def _probe_forecast(client, hdrs, monkeypatch):
            ("GET /api/forecast?source=twc",
             _get(client, "/api/forecast?source=twc&lat=33.3&lon=-111.9", hdrs))]
     twc_fails["on"] = True
+    # TWC answers are cached for forecast_twc.FRESH_S (2.9); the outage
+    # comes after that window, so the next request really asks TWC.
+    from app import forecast_twc
+    forecast_twc._reset_for_tests()
     out.append(("GET /api/forecast?source=twc (TWC down, falls back)",
                 _get(client, "/api/forecast?source=twc&lat=33.3&lon=-111.9", hdrs)))
     # The mocked upstream 500 must really take the fallback path, or the
@@ -357,11 +361,30 @@ def test_stable_endpoint_keeps_its_contract(client, monkeypatch, route):
     _assert_contract(route, bodies)
 
 
+def _served(app) -> set[tuple[str, str]]:
+    """(method, path) for every route the app serves, the ones an included
+    router carries too: since 2.9 the anonymous tier (/api/version among
+    it) lives in app/routers/public.py, and FastAPI lists an included
+    router in app.routes as a private wrapper around the router rather
+    than as its routes."""
+    out: set[tuple[str, str]] = set()
+
+    def walk(routes) -> None:
+        for r in routes:
+            inner = getattr(r, "original_router", None)
+            if inner is not None:
+                walk(inner.routes)
+                continue
+            for m in getattr(r, "methods", None) or ():
+                out.add((m, r.path))
+    walk(app.routes)
+    return out
+
+
 def test_stable_routes_exist_in_the_app(client):
     """The contract's routes are real routes, spelled the same way."""
     from app.main import app
-    have = {(m, r.path) for r in app.routes
-            for m in getattr(r, "methods", None) or ()}
+    have = _served(app)
     for route in _contract()["endpoints"]:
         method, path = route.split(" ", 1)
         assert (method, path) in have, f"{route} is in the contract but not served"

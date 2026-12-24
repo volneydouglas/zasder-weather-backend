@@ -20,12 +20,11 @@ from __future__ import annotations
 import datetime as _dt
 import json
 import logging
-import math
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from . import db
-from .config import settings
+from . import config
+from .coerce import finite
 
 log = logging.getLogger("heat-watch")
 
@@ -37,14 +36,6 @@ _CLOSE_BELOW_F = 8.0
 _LOCAL_CLOSE_HOUR = 22
 # The final card lingers before self-dismissing.
 _END_LINGER_MS = 30 * 60_000
-
-
-def _f(v) -> float | None:
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
 
 
 async def _get_state() -> dict[str, Any]:
@@ -63,10 +54,7 @@ async def _set_state(state: dict[str, Any] | None) -> None:
 
 
 def _local_hour(now_ms: int) -> int:
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = _dt.timezone.utc
+    tz = config.settings.tz
     return _dt.datetime.fromtimestamp(now_ms / 1000, tz).hour
 
 
@@ -95,7 +83,7 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int) -> None:
         for d0 in devices:
             if db.is_air_monitor_device(d0):
                 continue
-            t = _f((d0.get("lastData") or {}).get("tempf"))
+            t = finite((d0.get("lastData") or {}).get("tempf"))
             if t is not None:
                 target = (d0, t)
                 break
@@ -105,7 +93,7 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int) -> None:
     else:
         d = next((x for x in devices if x.get("mac") == state.get("mac")),
                  None)
-        tempf = _f((d.get("lastData") or {}).get("tempf")) if d else None
+        tempf = finite((d.get("lastData") or {}).get("tempf")) if d else None
 
     name = (d.get("name") if d else None) or state.get("mac") or "Station"
     mac_for_log = (d or {}).get("mac", state.get("mac"))
@@ -135,7 +123,7 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int) -> None:
                 log.info("heat day opened for %s at %.1fF", name, tempf)
             return
 
-        prev_hi = _f(state.get("hiF")) or (tempf if tempf is not None else thr)
+        prev_hi = finite(state.get("hiF")) or (tempf if tempf is not None else thr)
         hi = max(prev_hi, tempf) if tempf is not None else prev_hi
         # No current reading: the temperature-based close can't be judged,
         # but the local-hour close still applies.
@@ -168,7 +156,7 @@ async def check(cfg, devices: list[dict[str, Any]], now_ms: int) -> None:
                 "heat", payload, "Heat day", name)
             state.update({"hiF": hi, "lastPushMs": now_ms})
             await _set_state(state)
-        elif hi != _f(state.get("hiF")):
+        elif hi != finite(state.get("hiF")):
             state["hiF"] = hi
             await _set_state(state)
     except Exception:

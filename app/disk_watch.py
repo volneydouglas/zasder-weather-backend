@@ -36,7 +36,7 @@ import shutil
 from pathlib import Path
 
 from . import copy_jobs, db
-from .config import settings
+from . import config
 
 log = logging.getLogger("api")
 
@@ -70,7 +70,7 @@ def snapshot() -> dict | None:
     up the chain can be statted (unmounted volume) — absent is not zero,
     and the API surfaces null rather than a fake 100%-free disk."""
     usage = None
-    p = Path(settings.database_path).resolve().parent
+    p = Path(config.settings.database_path).resolve().parent
     for candidate in (p, *p.parents):
         try:
             usage = shutil.disk_usage(candidate)
@@ -146,7 +146,7 @@ async def check(cfg, now_ms: int, deliver) -> None:
     # destination can be the tempdir, which on a Fly machine is the root
     # filesystem, and a copy over there is no reason to stop watching the
     # volume (CodeRabbit, PR #40).
-    busy = copy_jobs.in_flight(settings.database_path)
+    busy = copy_jobs.in_flight(config.settings.database_path)
     if busy:
         log.debug("disk watch: skipping a tick while %s is in flight", busy)
         return

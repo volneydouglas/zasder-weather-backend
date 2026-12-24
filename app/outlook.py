@@ -14,6 +14,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
+from .coerce import finite
 
 log = logging.getLogger("zasder.outlook")
 
@@ -65,14 +66,6 @@ class OutlookReport:
 # screen-level air a few degrees above freezing on a clear calm night.
 FREEZE_LOW_F = 32
 FROST_LOW_F = 34
-
-
-def _num(v: Any) -> float | None:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if f == f and abs(f) != float("inf") else None
 
 
 def _at(daily: dict[str, Any], key: str, i: int) -> Any:
@@ -127,7 +120,7 @@ def _narrative_for(narrative: list[Any] | None, when: str,
 def _deg(low_f: Any) -> int | None:
     """The whole degree a sentence prints for `low_f` (the `:.0f` every
     report line uses), or None."""
-    v = _num(low_f)
+    v = finite(low_f)
     return int(f"{v:.0f}") if v is not None else None
 
 
@@ -198,14 +191,14 @@ def build(daily: dict[str, Any], *, narrative: list[Any] | None, when: str,
     # 2.8: the frost decision reads the night's low corrected for this
     # station's measured bias (forecast_skill.low_offset_f) when one is
     # known. The forecast's own high and low below stay as issued.
-    night_low = _num(_at(daily, "temperature_2m_min", _row(daily, night, 1)))
+    night_low = finite(_at(daily, "temperature_2m_min", _row(daily, night, 1)))
     if night_low is not None and low_offset_f is not None:
         frost = frost_line(night_low + low_offset_f, adjusted=True)
     else:
         frost = frost_line(night_low)
     code = _at(daily, "weather_code", i)
     sky = SKY_WORDS.get(int(code)) if isinstance(code, (int, float)) else None
-    pp = _num(_at(daily, "precipitation_probability_max", i))
+    pp = finite(_at(daily, "precipitation_probability_max", i))
     # Whitespace-only prose is no prose (CodeRabbit, PR #39): the push
     # and the HTML card key off truthiness.
     text = _narrative_for(narrative, when, target.isoformat())
@@ -218,10 +211,10 @@ def build(daily: dict[str, Any], *, narrative: list[Any] | None, when: str,
         date_label=target.strftime("%A, %B %-d"),
         for_date=target.isoformat(),
         when=when,
-        hi_f=_num(_at(daily, "temperature_2m_max", i)),
-        lo_f=_num(_at(daily, "temperature_2m_min", i)),
+        hi_f=finite(_at(daily, "temperature_2m_max", i)),
+        lo_f=finite(_at(daily, "temperature_2m_min", i)),
         precip_pct=int(round(pp)) if pp is not None else None,
-        wind_max_mph=_num(_at(daily, "wind_speed_10m_max", i)),
+        wind_max_mph=finite(_at(daily, "wind_speed_10m_max", i)),
         sky=sky,
         narrative=text,
         sunrise=_clock(_at(daily, "sunrise", i)),

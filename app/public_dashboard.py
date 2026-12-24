@@ -16,6 +16,34 @@ import time
 from collections.abc import Collection
 from typing import Any
 
+from . import config, db, logbook as _logbook
+from .coerce import finite
+
+
+async def effective_config() -> dict:
+    """Public-dashboard config, app-stored value winning field-by-field over
+    env (the WU-key/integrations precedent). This is the groundwork for the
+    1.7 apps' sharing screen: the flag the apps flip lives in server_kv, so
+    an operator can turn the public page on/off and choose primary-station
+    vs mirror-everything without touching env vars (Volney, 2026-08-21).
+    Lived in main.py as `_pd_effective` until 2.9, where map_beacon.py
+    reached it through a function-body `from .main import ...` (2.9
+    architecture review, backend A4)."""
+    settings = config.settings
+    raw_en = await db.get_kv("public_dashboard.enabled")
+    enabled = (raw_en == "1") if raw_en in ("0", "1") else settings.public_dashboard
+    macs = await db.get_kv("public_dashboard.macs")
+    if macs is None:
+        macs = settings.public_dashboard_macs
+    loc = await db.get_kv("public_dashboard.location")
+    if loc is None:
+        loc = settings.public_dashboard_location
+    return {"enabled": enabled, "macs": macs or None, "location": loc or None,
+            "enabled_source": "app" if raw_en in ("0", "1") else "env",
+            # 2.7: the station logbook on the public History page. App
+            # setting only (no env), OFF unless the owner turns it on.
+            "logbook": await _logbook.public_enabled()}
+
 # Core chartable/tile fields. key = API field name (as stored + returned by
 # db.history / db.latest_observation). Order here = order on the page.
 FIELD_META: dict[str, dict[str, Any]] = {
@@ -34,17 +62,6 @@ FIELD_META: dict[str, dict[str, Any]] = {
 }
 CORE_FIELDS = ["tempf", "humidity", "windspeedmph", "baromrelin", "hourlyrainin",
                "uv", "solarradiation"]
-
-
-def _num(v: Any) -> float | None:
-    """Coerce to a FINITE float, else None. Infinity matters as much as NaN:
-    int(inf) raises OverflowError, which would 500 the public page just like
-    int(nan) raises ValueError."""
-    try:
-        f = float(v)
-        return f if math.isfinite(f) else None
-    except (TypeError, ValueError):
-        return None
 
 
 def _fmt(v: float | None, unit: str) -> str:
@@ -394,8 +411,8 @@ def render_now_strip(stations: list[dict[str, Any]],
         return ""
     primary = stations[0]
     po = primary.get("obs") or {}
-    temp = _num(po.get("tempf"))
-    feels = _num(po.get("feelsLike"))
+    temp = finite(po.get("tempf"))
+    feels = finite(po.get("feelsLike"))
     temp_html = f"{round(temp)}°" if temp is not None else "—"
     feels_html = (f'<div class="cc-feels">feels {round(feels)}°</div>'
                   if feels is not None and (temp is None or abs(feels - temp) >= 1)
@@ -406,8 +423,8 @@ def render_now_strip(stations: list[dict[str, Any]],
         best = None
         for st in stations:
             o = st.get("obs") or {}
-            v = _num(o.get(field))
-            ts = _num(o.get("dateutc"))
+            v = finite(o.get(field))
+            ts = finite(o.get("dateutc"))
             if v is None or ts is None:
                 continue
             if best is None or ts > best[2]:
@@ -454,7 +471,7 @@ def render_now_strip(stations: list[dict[str, Any]],
     today_html = (f'<div class="cc-chips now-today">{"".join(today)}</div>'
                   if today else "")
 
-    ages = [_num((st.get("obs") or {}).get("dateutc")) for st in stations]
+    ages = [finite((st.get("obs") or {}).get("dateutc")) for st in stations]
     ages = [a for a in ages if a is not None]
     meta_bits = [f"{len(stations)} stations"]
     if location:
@@ -520,7 +537,7 @@ def svg_wind_rose(samples: list[tuple[float, float]], size: int = 200) -> str:
     # Defence in depth: filter through _num so a non-finite direction or speed
     # can't reach int() below and 500 the page (the caller filters too).
     data = [(dv % 360.0, sv)
-            for dv, sv in ((_num(d), _num(s)) for d, s in samples)
+            for dv, sv in ((finite(d), finite(s)) for d, s in samples)
             if dv is not None and sv is not None]
     if len(data) < 3:
         return '<div class="chart-empty">no wind data in the last 24h</div>'
@@ -636,7 +653,7 @@ def shown_fields(fields: list[str], obs: dict[str, Any] | None,
     def seen_now(key: str) -> bool:
         # The producers keep only finite numbers in a series, so any entry
         # is a reading; a current value counts the same way.
-        return _num(o.get(key)) is not None or bool(series.get(key))
+        return finite(o.get(key)) is not None or bool(series.get(key))
 
     ever = ((records or {}).get("periods", {}).get("all", {}) or {}).get("fields")
     if not records or not isinstance(ever, dict):
@@ -650,7 +667,7 @@ def shown_fields(fields: list[str], obs: dict[str, Any] | None,
         evidence = _EVER_REPORTED_BY.get(key, (key,))
         if (key == "tempf" or key in measured
                 or any(k in ever for k in evidence)
-                or any(_num(o.get(k)) is not None for k in evidence)
+                or any(finite(o.get(k)) is not None for k in evidence)
                 or series.get(key)):
             out.append(key)
     return out
@@ -674,9 +691,9 @@ def summary_stats(rows: list[dict[str, Any]]) -> dict[str, Any]:
         out = []
         for r in rows:
             t = r.get("dateutc")
-            v = _num(r.get(extreme)) if extreme else None
+            v = finite(r.get(extreme)) if extreme else None
             if v is None:
-                v = _num(r.get(key))
+                v = finite(r.get(key))
             if t is not None and v is not None:
                 out.append((int(t), v))
         return out
@@ -751,10 +768,10 @@ def render_rain_periods(o: dict[str, Any]) -> str:
     """Today / Week / Month / Year rain, from the same enriched values the
     app's dashboard shows. Hidden entirely for a station with no rain
     counters — absent is not zero."""
-    pairs = [("Today", _num(o.get("dailyrainin"))),
-             ("Week", _num(o.get("weeklyrainin"))),
-             ("Month", _num(o.get("monthlyrainin"))),
-             ("Year", _num(o.get("yearlyrainin")))]
+    pairs = [("Today", finite(o.get("dailyrainin"))),
+             ("Week", finite(o.get("weeklyrainin"))),
+             ("Month", finite(o.get("monthlyrainin"))),
+             ("Year", finite(o.get("yearlyrainin")))]
     if all(v is None for _, v in pairs):
         return ""
     cells = "".join(
@@ -868,14 +885,14 @@ def render_air_station(name: str, obs: dict[str, Any] | None,
     humidity tiles appear ONLY when the monitor reports them (an outdoor
     AirGradient does, absent is not zero)."""
     o = obs or {}
-    pm = _num(o.get("pm25"))
+    pm = finite(o.get("pm25"))
     band = pm25_band(pm)
     if pm is not None and band is not None:
         hero_html = (f'<div class="cc-temp aq-hero">{pm:.1f}'
                      f'<span class="aq-unit">µg/m³ PM2.5</span></div>'
                      f'<div class="aq-band"><i style="background:{band[1]}"></i>'
                      f'{_esc(band[0])}</div>')
-    elif (co2_hero := _num(o.get("co2"))) is not None:
+    elif (co2_hero := finite(o.get("co2"))) is not None:
         # A CO₂ monitor (Govee H5140) has no particle sensor: its hero is
         # the CO₂ reading with the same 1000/2000 ppm states the tile uses.
         st = co2_state(co2_hero)
@@ -888,11 +905,11 @@ def render_air_station(name: str, obs: dict[str, Any] | None,
         hero_html = '<div class="cc-feels aq-nodata">PM2.5 not reported yet</div>'
 
     tiles = []
-    pm10 = _num(o.get("pm10"))
+    pm10 = finite(o.get("pm10"))
     tiles.append(_air_tile(
         "PM10", f"{pm10:.1f} µg/m³" if pm10 is not None else "no reading",
         "", AIR_TILE_COLORS["pm10"]))
-    co2 = _num(o.get("co2"))
+    co2 = finite(o.get("co2"))
     state = co2_state(co2)
     tiles.append(_air_tile(
         "CO2" + (f" · {state}" if state else ""),
@@ -902,12 +919,12 @@ def render_air_station(name: str, obs: dict[str, Any] | None,
     # Sensirion VOC/NOx index: 1 to 500, 100 = the sensor's learned typical
     # air, higher = more than usual.
     for key, label in (("tvoc_index", "TVOC index"), ("nox_index", "NOx index")):
-        v = _num(o.get(key))
+        v = finite(o.get(key))
         tiles.append(_air_tile(
             label, f"{round(v)}" if v is not None else "no reading",
             "1 to 500 · 100 typical", AIR_TILE_COLORS[key]))
     for key in ("tempf", "humidity"):
-        v = _num(o.get(key))
+        v = finite(o.get(key))
         if v is None:
             continue
         meta = FIELD_META[key]
@@ -975,8 +992,8 @@ def render_station(name: str, obs: dict[str, Any] | None,
                                   location=location, android_url=android_url)
     o = obs or {}
     fields = shown_fields(fields, o, series, records, measured)
-    temp = _num(o.get("tempf"))
-    feels = _num(o.get("feelsLike"))
+    temp = finite(o.get("tempf"))
+    feels = finite(o.get("feelsLike"))
     temp_html = f"{round(temp)}°" if temp is not None else "—"
     feels_html = (f'<div class="cc-feels">feels {round(feels)}°</div>'
                   if feels is not None and (temp is None or abs(feels - temp) >= 1)
@@ -989,7 +1006,7 @@ def render_station(name: str, obs: dict[str, Any] | None,
         if key == "tempf":
             continue
         meta = FIELD_META[key]
-        v = _num(o.get(key))
+        v = finite(o.get(key))
         chips.append(
             f'<div class="cc-chip"><span class="cc-k">{_esc(meta["label"])}</span>'
             f'<span class="cc-v" style="color:{meta["color"]}">{_fmt(v, meta["unit"])}</span></div>'
@@ -1122,7 +1139,7 @@ def render_records(records: dict[str, Any] | None, tz_name: str) -> str:
         when = _record_date(at, tz_name)
         cards.append(
             f'<div class="rec"><div class="rec-k">{_esc(label)}</div>'
-            f'<div class="rec-v">{_fmt(_num(val), unit)}</div>'
+            f'<div class="rec-v">{_fmt(finite(val), unit)}</div>'
             f'<div class="rec-d">{_esc(when)}</div></div>'
         )
     if not cards:

@@ -143,13 +143,9 @@ def _method_of(days: list[dict[str, Any]]) -> str:
 async def send_if_due(devices: list[dict[str, Any]], now_ms: int) -> bool:
     """05:00 local, once a day, to every enabled webhook. Returns True when
     it sent (the tests read it)."""
-    from zoneinfo import ZoneInfo
     from . import db, webhooks
     from .config import settings
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        return False
+    tz = settings.tz
     local = datetime.fromtimestamp(now_ms / 1000, tz)
     if local.hour < SEND_HOUR:
         return False
@@ -196,3 +192,10 @@ def _reap_dispatch(task) -> None:
         # The type only: an httpx error's text carries the URL, and a
         # webhook URL can hold a secret (CodeRabbit, PR #87).
         log.warning("watering call delivery failed: %s", type(exc).__name__)
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    _DISPATCH_TASKS.clear()

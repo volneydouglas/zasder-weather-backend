@@ -62,6 +62,21 @@ _STATUS_SLUG = {"awn": "ambientweather", "weatherlink": "davis-cloud",
 _OPTIONAL_FIELDS = frozenset({"name", "macs", "devices"})
 
 
+async def effective_wu_key() -> str | None:
+    """The Weather Underground key: app-managed value over the env secret,
+    the SMTP-password pattern. Powers the TWC forecast source, the
+    outlook reports and the WU import. Lived in main.py until 2.9, where
+    alerts.py and crawlspace_watch.py reached it through a function-body
+    `from .main import ...` (2.9 architecture review, backend A4)."""
+    return await db.get_kv("wu_api_key") or settings.wu_api_key
+
+
+# Providers whose `station_id` picks ONE station of an account by number.
+# The number is nowhere a person looks first (Thierry, 11-12, typed his
+# WeatherLink login there), so the check lists what the account has.
+STATION_PROVIDERS = frozenset({"weatherlink", "tempest"})
+
+
 def _kv_key(provider: str, field: str) -> str:
     return f"integration.{provider}.{field}"
 
@@ -185,6 +200,71 @@ def _check_station_id(configured: Any, stations: list[dict[str, Any]],
             f"(available: {have})")
 
 
+def _station_rows(provider: str, stations: Any) -> list[dict[str, str]]:
+    """A vendor's station list as [{"id", "name"}], ids as text. Anything
+    that is not a station with an id is skipped, not guessed at."""
+    name_key = "station_name" if provider == "weatherlink" else "name"
+    rows: list[dict[str, str]] = []
+    for s in stations if isinstance(stations, list) else []:
+        if not isinstance(s, dict) or s.get("station_id") in (None, ""):
+            continue
+        name = s.get(name_key)
+        rows.append({"id": str(s["station_id"]),
+                     "name": name.strip() if isinstance(name, str) else ""})
+    return rows
+
+
+def name_stations(rows: list[dict[str, str]]) -> str:
+    """"246975 (Maison), 251001" for a message."""
+    return ", ".join(f"{r['id']} ({r['name']})" if r["name"] else r["id"]
+                     for r in rows)
+
+
+async def account_stations(provider: str,
+                           overrides: dict[str, Any] | None = None) -> list[dict[str, str]]:
+    """The stations the account's credentials can see (2.9), for the two
+    providers that need one picked. `overrides` are credentials from a
+    request that was not stored (a save refused over its station id), so
+    the refusal can still name the ids. Empty when the credentials are
+    missing; an upstream failure raises, and the caller decides."""
+    if provider not in STATION_PROVIDERS:
+        return []
+    eff = await effective(provider)
+    creds = [f for f in _required(provider) if f != "station_id"]
+    for f in creds:
+        v = (overrides or {}).get(f)
+        if isinstance(v, str) and v.strip():
+            eff[f] = v.strip()
+    if not all(eff.get(f) not in (None, "") for f in creds):
+        return []
+    client: Any = None
+    try:
+        if provider == "weatherlink":
+            from .weatherlink_client import WeatherLinkClient
+            client = WeatherLinkClient(eff["api_key"], eff["api_secret"])
+            found = await client.list_stations()
+        else:
+            from .tempest_client import TempestClient
+            client = TempestClient(eff["token"])
+            found = await client.stations()
+    finally:
+        if client is not None and hasattr(client, "aclose"):
+            await client.aclose()
+    return _station_rows(provider, found)
+
+
+async def stations_within_budget(provider: str,
+                                 overrides: dict[str, Any] | None = None,
+                                 ) -> list[dict[str, str]]:
+    """`account_stations`, for a response that must not wait on a vendor: nothing
+    rather than an error or a hang (the list is a help, never the answer)."""
+    try:
+        return await asyncio.wait_for(account_stations(provider, overrides),
+                                      timeout=PROBE_BUDGET_S)
+    except Exception:                    # noqa: BLE001 — a help, not a result
+        return []
+
+
 def _check_macs(configured: Any, devices: list[dict[str, Any]]) -> str | None:
     """The Ecowitt twin of _check_station_id: every configured MAC must be a
     weather station the keys can see, and an unrestricted account must have
@@ -217,15 +297,30 @@ def _check_macs(configured: Any, devices: list[dict[str, Any]]) -> str | None:
 PROBE_BUDGET_S = 8.0
 
 
-async def probe(provider: str) -> str | None:
+async def probe(provider: str,
+                found: list[dict[str, str]] | None = None) -> str | None:
+    """`found` (2.9) is filled with the account's stations when the check
+    fails over the station (none picked, or one the account does not
+    have), from the listing the check already made: the caller can offer
+    them without a second upstream call."""
     try:
-        return await asyncio.wait_for(_probe(provider), timeout=PROBE_BUDGET_S)
+        return await asyncio.wait_for(_probe(provider, found),
+                                      timeout=PROBE_BUDGET_S)
     except asyncio.TimeoutError:
         return (f"{provider} did not answer within {PROBE_BUDGET_S:.0f} s; "
                 "saved — the poller keeps trying in the background")
 
 
-async def _probe(provider: str) -> str | None:
+def _station_check(provider: str, configured: Any, stations: Any,
+                   found: list[dict[str, str]] | None) -> str | None:
+    msg = _check_station_id(configured, stations, "station_id")
+    if msg is not None and found is not None:
+        found.extend(_station_rows(provider, stations))
+    return msg
+
+
+async def _probe(provider: str,
+                 found: list[dict[str, str]] | None = None) -> str | None:
     """One cheap authenticated upstream call with the effective credentials.
     Returns None when they work, else a short human-readable reason. Wrong
     keys used to save as a silent success — "On" in the UI, the failure
@@ -237,6 +332,24 @@ async def _probe(provider: str) -> str | None:
     credential ever rides one (the CR-01 redaction contract)."""
     eff = await effective(provider)
     if not all(eff.get(f) not in (None, "") for f in _required(provider)):
+        if (provider in STATION_PROVIDERS
+                and eff.get("station_id") in (None, "")
+                and all(eff.get(f) not in (None, "")
+                        for f in _required(provider) if f != "station_id")):
+            # Keys and no station: nothing polls, and that used to save as
+            # a silent success with the source still off (2.9; the advice
+            # until now was "save with Station ID 1 and read the error").
+            try:
+                rows = await account_stations(provider)
+            except Exception as e:       # noqa: BLE001 — reported, not lost
+                return str(e) or type(e).__name__
+            if not rows:
+                return ("keys work but no station is visible on this "
+                        "account")
+            if found is not None:
+                found.extend(rows)
+            return ("keys work; Station ID is still needed. This account "
+                    f"has: {name_stations(rows)}")
         return None                      # unconfigured — nothing to check
     client: Any = None
     try:
@@ -248,8 +361,8 @@ async def _probe(provider: str) -> str | None:
             from .weatherlink_client import WeatherLinkClient
             client = WeatherLinkClient(eff["api_key"], eff["api_secret"])
             stations = await client.list_stations()
-            return _check_station_id(eff.get("station_id"), stations,
-                                     "station_id")
+            return _station_check(provider, eff.get("station_id"), stations,
+                                  found)
         elif provider == "tempest":
             from .tempest_client import TempestClient
             client = TempestClient(eff["token"])
@@ -259,8 +372,8 @@ async def _probe(provider: str) -> str | None:
             # Doren typed 170964 (not his station) and it looked connected
             # for a day (2026-08-21, finding #20). The id must be one the
             # token can actually see.
-            return _check_station_id(eff.get("station_id"), stations,
-                                     "station_id")
+            return _station_check(provider, eff.get("station_id"), stations,
+                                  found)
         elif provider == "ecowitt-cloud":
             from .ecowitt_cloud_client import EcowittCloudClient
             client = EcowittCloudClient(eff["application_key"], eff["api_key"])

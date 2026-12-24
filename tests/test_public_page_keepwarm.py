@@ -15,7 +15,7 @@ import pytest
 
 class _Mod:
     """The live module, looked up per use: the `client` fixture re-imports
-    app.main, and a module-level import would build Settings before
+    app.main and its routers, and a module-level import would build Settings before
     conftest sets the environment."""
     def __init__(self, name):
         self._name = name
@@ -30,7 +30,7 @@ class _Mod:
             setattr(importlib.import_module(self._name), attr, value)
 
 
-_m = _Mod("app.main")
+_m = _Mod("app.routers.public")
 pd = _Mod("app.public_dashboard")
 _pp = _Mod("app.publish_policy")
 
@@ -51,7 +51,7 @@ def _arm(monkeypatch, builds, enabled=True):
     async def one_device():
         return [{"mac": "AA:BB:CC:DD:EE:FF", "name": "Yard"}]
 
-    main = importlib.import_module("app.main")
+    main = importlib.import_module("app.routers.public")
     monkeypatch.setattr(main, "_build_public_dashboard", fake_build)
     monkeypatch.setattr(main.db, "list_devices", one_device)
 
@@ -122,7 +122,7 @@ def test_keepwarm_backs_off_on_a_slow_box(client, monkeypatch):
 def test_a_slow_build_is_logged_with_its_duration(client, monkeypatch, caplog):
     builds = []
     _arm(monkeypatch, builds)
-    monkeypatch.setattr(importlib.import_module("app.main"), "_PUBLIC_DASH_SLOW_S", 0.0)
+    monkeypatch.setattr(importlib.import_module("app.routers.public"), "_PUBLIC_DASH_SLOW_S", 0.0)
     _m._PUBLIC_DASH_CACHE = None
     with caplog.at_level(logging.WARNING):
         assert _tick() is True
@@ -208,7 +208,7 @@ def test_a_restore_between_lookup_and_build_never_stores_old_stations(client, mo
     refresh captured the policy generation. A restore in between stored the
     old database's stations under the new generation. The build now reads
     the station list after the generation, so it sees the restored one."""
-    main = importlib.import_module("app.main")
+    main = importlib.import_module("app.routers.public")
     settings = importlib.import_module("app.config").settings
     monkeypatch.setattr(settings, "public_dashboard", True)
     seen = []
@@ -223,15 +223,15 @@ def test_a_restore_between_lookup_and_build_never_stores_old_stations(client, mo
 
     monkeypatch.setattr(main.db, "list_devices", list_devices)
     monkeypatch.setattr(main, "_build_public_dashboard", fake_build)
-    main._PUBLIC_DASH_CACHE = None
+    _m._PUBLIC_DASH_CACHE = None
 
     async def go():
         stale = await main.db.list_devices()          # the caller's lookup
         current["devices"] = [{"mac": "NEW", "name": "Restored"}]
         importlib.import_module("app.publish_policy").bump()   # the restore
-        main._refresh_public_dashboard_soon(stale, int(time.time() * 1000))
-        await main._PUBLIC_DASH_REFRESH_TASK
+        _m._refresh_public_dashboard_soon(stale, int(time.time() * 1000))
+        await _m._PUBLIC_DASH_REFRESH_TASK
 
     asyncio.run(go())
     assert seen == [["NEW"]]
-    assert "OLD" not in main._PUBLIC_DASH_CACHE[1]
+    assert "OLD" not in _m._PUBLIC_DASH_CACHE[1]

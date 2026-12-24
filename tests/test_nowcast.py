@@ -169,6 +169,41 @@ def test_check_gates(monkeypatch):
     asyncio.run(run())
 
 
+def test_an_episode_opened_during_the_forecast_fetch_suppresses_the_warning(monkeypatch):
+    """CodeRabbit, PR #154: the storm-watch button opens an episode from a
+    request, not from the monitor tick, so it can land while check() awaits
+    Open-Meteo. The gate is read again before the push and the Live
+    Activity; with no episode the same fetch still warns."""
+    import asyncio
+
+    async def run():
+        now = int(time.time() * 1000)
+        series = [(now + (10 + i * 15) * 60_000, v) for i, v in enumerate([1.0, 2.0])]
+        sent = []
+        press = {"during_fetch": True}
+
+        async def fake_fetch(lat, lon):
+            if press["during_fetch"]:
+                STORM["AA"] = {"started_ms": now}
+            return series
+
+        async def fake_deliver(cfg, subject, body, ptitle, pbody, email_ok=True, **kw):
+            sent.append(subject)
+            return True
+
+        monkeypatch.setattr(nowcast, "fetch_minutely", fake_fetch)
+        await nowcast.check(_Cfg(), [_device()], now, fake_deliver)
+        assert sent == [], "the episode that opened mid-fetch holds the warning"
+        assert await nowcast._get_state() == {}, "and no alert is recorded as sent"
+        STORM.clear()
+        press["during_fetch"] = False
+        nowcast._reset_for_tests()
+        await nowcast.check(_Cfg(), [_device()], now + 60_000, fake_deliver)
+        assert len(sent) == 1
+
+    asyncio.run(run())
+
+
 def test_a_bucket_already_begun_is_starting_now_not_a_past_time(monkeypatch):
     """The API returns the current quarter-hour too, and a poll can land
     six minutes into it: the push said "around 11:30 AM" at 11:36."""

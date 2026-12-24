@@ -15,7 +15,15 @@ import re
 
 import pytest
 
+from tests.conftest import RELOAD_MODULES
+
 APP = pathlib.Path(__file__).resolve().parent.parent / "app"
+# app/private/ (2.9) is not mirrored but its routes are gated like any
+# other and belong in every sweep here, and app/routers/ (2.9) is where
+# the anonymous tier lives; the globs are explicit because a flat
+# APP.glob("*.py") would silently stop seeing either.
+SOURCES = (sorted(APP.glob("*.py")) + sorted((APP / "private").glob("*.py"))
+           + sorted((APP / "routers").glob("*.py")))
 H_PRIMARY = {"Authorization": "Bearer test-api-token"}
 H_REVIEWER = {"Authorization": "Bearer test-reviewer-token"}
 H_GUEST = {"Authorization": "Bearer test-guest-token"}
@@ -31,7 +39,7 @@ def _routes():
     regex made them invisible to EVERY sweep in this file — a future
     mutating api_route would have passed the whole audit green."""
     out = []
-    for f in sorted(APP.glob("*.py")):
+    for f in SOURCES:
         lines = f.read_text().splitlines()
         for i, line in enumerate(lines):
             m = re.match(
@@ -175,7 +183,7 @@ def _handler_body(path: str, method: str, fname: str | None = None) -> str:
     in-handler auth check as missing.
     """
     import ast
-    for f in sorted(APP.glob("*.py")):
+    for f in SOURCES:
         if fname is not None and f.name != fname:
             continue
         text = f.read_text()
@@ -419,10 +427,7 @@ def guest_client(temp_env, monkeypatch):
     reload dance so Settings picks the variable up."""
     import importlib, sys
     monkeypatch.setenv("GUEST_API_TOKENS", "test-guest-token")
-    for mod in ["app.config", "app.db", "app.insights", "app.wu_upload",
-                "app.capture", "app.ingest", "app.discovery",
-                "app.alerts", "app.apns", "app.relay", "app.integrations",
-                "app.main"]:
+    for mod in RELOAD_MODULES:
         if mod in sys.modules:
             importlib.reload(sys.modules[mod])
     from fastapi.testclient import TestClient
@@ -544,10 +549,7 @@ def test_shared_write_surface_is_exactly_the_designed_set():
 def write_share_client(temp_env):
     """A client plus a freshly minted zww_ token."""
     import importlib, sys
-    for mod in ["app.config", "app.db", "app.insights", "app.wu_upload",
-                "app.capture", "app.ingest", "app.discovery",
-                "app.alerts", "app.apns", "app.relay", "app.integrations",
-                "app.main"]:
+    for mod in RELOAD_MODULES:
         if mod in sys.modules:
             importlib.reload(sys.modules[mod])
     from fastapi.testclient import TestClient

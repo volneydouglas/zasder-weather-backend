@@ -231,3 +231,12 @@ async def push_tokens_fcm(tokens: list[str], title: str, body: str,
                 failed += 1
                 log.warning("FCM HTTP %s: %s", resp.status_code, resp.text[:160])
     return {"sent": sent, "dead": dead, "failed": failed}
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    global _access, _sa_cache
+    _access = None
+    _sa_cache = None

@@ -448,3 +448,11 @@ async def drift(mac: str, coords: tuple[float, float] | None,
             verdict["unit"] = unit
             out["fields"][field] = verdict
     return out
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    # An asyncio.Lock binds to its first loop.
+    _LOCKS.clear()

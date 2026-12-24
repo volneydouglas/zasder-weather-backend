@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from email.message import EmailMessage
 from zoneinfo import ZoneInfo
 
-from . import apns, db, storm, storm_watch
+from . import apns, db, integrations, storm, storm_watch
 from .config import settings
 
 log = logging.getLogger("alerts")
@@ -399,6 +399,8 @@ ALERT_SEVERITY: dict[str, str] = {
     # 2.8: the crawlspace forecast notice is a heads-up at sunset; the
     # sensor's 32 °F level passes severity="warning" explicitly.
     "crawlspace": "watch",
+    # 2.9: a seasonal heads-up is a chore a week out, never urgent.
+    "headsup": "watch",
     "nws": "warning",
     "lightning_clear": "info",
     "first_frost": "info",
@@ -451,8 +453,7 @@ async def _morning_outlook(coords, local):
     source = cfg.outlook_source if cfg.outlook_source in ol.SOURCES else ol.SOURCE_OPEN_METEO
     wu_key = None
     if source == ol.SOURCE_TWC:
-        from .main import effective_wu_key
-        wu_key = await effective_wu_key()
+        wu_key = await integrations.effective_wu_key()
     daily, narrative, used, fallback = await ol.fetch_daily(
         coords[0], coords[1], source=source, wu_key=wu_key,
         tz_name=settings.timezone)
@@ -627,10 +628,7 @@ def _local_date_iso(ms: int) -> str:
     """The local calendar day a timestamp fell on, for the report's
     `for_date`. Falls back to UTC exactly like the digest does, so a bad
     TIMEZONE never takes a report write down with it."""
-    try:
-        tz = ZoneInfo(settings.timezone)
-    except Exception:
-        tz = ZoneInfo("UTC")
+    tz = settings.tz
     return datetime.fromtimestamp(ms / 1000, tz).date().isoformat()
 
 
@@ -1095,7 +1093,6 @@ async def report_theme_now(cfg, devices: list[dict[str, Any]] | None = None
     after_dark = None
     try:
         from datetime import datetime as _dt
-        from zoneinfo import ZoneInfo
         from . import almanac
         from .config import settings as _settings
         rows = devices if devices is not None else await db.list_devices()
@@ -1107,7 +1104,7 @@ async def report_theme_now(cfg, devices: list[dict[str, Any]] | None = None
                 coords = (float(c["lat"]), float(c["lon"]))
                 break
         if coords is not None:
-            tz = ZoneInfo(_settings.timezone)
+            tz = _settings.tz
             now_local = _dt.now(tz)
             sunrise = almanac.sun_event_local(coords[0], coords[1],
                                               now_local.date(), rising=True,
@@ -1532,6 +1529,13 @@ class AlertMonitor:
             await crawlspace_watch.check(cfg, devices, now_ms, _deliver)
         except Exception:
             log.exception("crawlspace watch failed")
+        # ── 2.9: seasonal heads-ups (opt-in; Doren's Automower). Reads the
+        # 16-day forecast every six hours; a no-op on every other tick.
+        from . import seasonal_headsup
+        try:
+            await seasonal_headsup.check(cfg, devices, now_ms, _deliver)
+        except Exception:
+            log.exception("seasonal heads-up failed")
         repeat_ms = int(cfg.repeat_hours * 3600 * 1000)
         states = await db.get_alert_states()
         dev_prefs = await db.get_device_alert_prefs()
@@ -1695,6 +1699,36 @@ class AlertMonitor:
         if not rules:
             return
         rstates = await db.get_rule_states_full()
+        # 2.9: a rule outside its season is not judged at all. Whatever
+        # trigger state it carried is cleared, so the first crossing of
+        # the next season speaks instead of meeting a stale triggered=1.
+        # Judged at THIS tick's clock, not the list's, so the verdict and
+        # the reading it gates share one instant.
+        from . import rule_season
+        resting = {r["id"] for r in rules if not rule_season.in_season(
+            now_ms, settings.timezone, r.get("season_start"), r.get("season_end"))}
+        if resting:
+            for rid in sorted({k[0] for k in rstates} & resting):
+                await db.clear_rule_state(rid)
+            rstates = {k: v for k, v in rstates.items() if k[0] not in resting}
+            rules = [r for r in rules if r["id"] not in resting]
+            if not rules:
+                return
+        # A trigger recorded before the current season opened belongs to
+        # the last one. The cleanup above never ran for a rule that was
+        # paused, or on a server that was stopped, all off-season, so the
+        # state is dated against the season instead (CodeRabbit, PR #173).
+        # A trigger from THIS season stays: a restart does not repeat it.
+        reopened = False
+        for r in rules:
+            opened = rule_season.season_opened_ms(
+                now_ms, settings.timezone,
+                r.get("season_start"), r.get("season_end"))
+            if opened is not None and any(k[0] == r["id"] for k in rstates):
+                if await db.clear_rule_state_before(r["id"], opened):
+                    reopened = True
+        if reopened:
+            rstates = await db.get_rule_states_full()
         for d in devices:
             last = d.get("lastData") or {}
             # Pass 1: every rule's verdict on this reading. Pass 2 delivers,
@@ -2026,12 +2060,7 @@ class AlertMonitor:
         email_on, phone_on = channel_flags(
             getattr(cfg, "digest_channels", None), email_default=True)
         email_ready = bool(cfg.enabled and cfg.recipients) and email_on
-        try:
-            tz = ZoneInfo(settings.timezone)
-        except Exception:
-            # UTC, not system-local (R14): rollup day keys fall back to
-            # UTC (insights._tz), and "yesterday" must agree with them.
-            tz = ZoneInfo("UTC")
+        tz = settings.tz
         local = datetime.fromtimestamp(now_ms / 1000, tz)
         # Hour AND minute (2.0): the report goes on the first tick at or
         # after the chosen clock time. getattr: test fixtures and 1.9 rows
@@ -2198,10 +2227,7 @@ class AlertMonitor:
         recipients. Stamped only when something was delivered (or there
         was nobody to deliver to), so a transient failure retries next
         tick, the morning report's rule."""
-        try:
-            tz = ZoneInfo(settings.timezone)
-        except Exception:
-            tz = ZoneInfo("UTC")
+        tz = settings.tz
         local = datetime.fromtimestamp(now_ms / 1000, tz)
         if local.hour * 60 + local.minute < hour * 60 + minute:
             return
@@ -2218,8 +2244,7 @@ class AlertMonitor:
         source = cfg.outlook_source if cfg.outlook_source in ol.SOURCES else ol.SOURCE_OPEN_METEO
         wu_key = None
         if source == ol.SOURCE_TWC:
-            from .main import effective_wu_key
-            wu_key = await effective_wu_key()
+            wu_key = await integrations.effective_wu_key()
         daily, narrative, used, fallback = await self._fetch_outlook(
             coords, source, wu_key, settings.timezone)
         # The day the SLOT describes, from its configured hour, not the
@@ -2316,10 +2341,7 @@ class AlertMonitor:
         or poor night is stamped and never sent."""
         if not cfg.sky_notes:
             return
-        try:
-            tz = ZoneInfo(settings.timezone)
-        except Exception:
-            tz = ZoneInfo("UTC")
+        tz = settings.tz
         local = datetime.fromtimestamp(now_ms / 1000, tz)
         day_key = local.date().isoformat()
         if await db.get_kv("alerts.sky.day") == day_key:
@@ -2423,10 +2445,7 @@ class AlertMonitor:
         decided once whatever the server's zone."""
         if not cfg.sunset_alert:
             return
-        try:
-            tz = ZoneInfo(settings.timezone)
-        except Exception:
-            tz = ZoneInfo("UTC")
+        tz = settings.tz
         local = datetime.fromtimestamp(now_ms / 1000, tz)
         from . import places, sunset as ss
         weather = [d for d in devices if not db.is_air_monitor_device(d)]
@@ -2577,10 +2596,7 @@ class AlertMonitor:
         same tick); a station whose place has already had its first frost
         this season files its own key silently when it freezes."""
         from . import places
-        try:
-            tz = ZoneInfo(settings.timezone)
-        except Exception:
-            tz = None
+        tz = settings.tz
         local = datetime.fromtimestamp(now_ms / 1000, tz)
         season = local.year if local.month >= 8 else local.year - 1
         devices = [d for d in devices if not db.is_air_monitor_device(d)]
@@ -2881,3 +2897,10 @@ def _device_threshold(mac: str, dev_prefs: dict, default_min: float) -> float | 
         if dp.get("threshold_min") is not None:
             return float(dp["threshold_min"])
     return float(settings.alert_stale_minutes_by_mac.get(mac, default_min))
+
+
+def _reset_for_tests() -> None:
+    """Tests: forget this module's process-global state (tests/conftest.py
+    calls every imported module's `_reset_for_tests`; tests/test_state_sweep.py
+    proves each one names every cache, lock, job table and counter)."""
+    _WEBHOOK_TASKS.clear()

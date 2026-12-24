@@ -236,6 +236,10 @@ def test_a_twc_outage_is_not_a_refused_key(client, monkeypatch):
     asyncio.run(fs.check(DEVICES, now))
     assert asyncio.run(fs.twc_status(now)) == fs.STATUS_ARCHIVING
     asyncio.run(db.set_kv(fs._KV_LAST, "0"))
+    # The next beat is _INTERVAL_MS (6 h) later, long past the 10 minute
+    # rest forecast_twc gives a key after a failure (2.9).
+    from app import forecast_twc
+    forecast_twc._reset_for_tests()
     asyncio.run(fs.check(DEVICES, now + fs._INTERVAL_MS))
     assert len(calls) == 2
 
@@ -670,3 +674,23 @@ def test_a_server_without_a_location_says_so_per_source(client, monkeypatch):
     assert {s["status"] for s in src["items"]} == {"no_location"}
     assert {s["days_until_enough"] for s in src["items"]} == {None}
     assert src["best"] is None and src["best_reason"] == "too_few_sources"
+
+
+def test_a_key_resting_after_the_routes_401_still_marks_it_refused(client, monkeypatch):
+    """The forecast route hits the 401 first and the key rests; the archive's
+    next beat gets CoolingDown, not the HTTP error, and must still record
+    the refusal (CodeRabbit, PR #178)."""
+    from app import db, forecast_snapshots as fs, forecast_twc
+    key = "k" * 32
+    asyncio.run(db.set_kv("wu_api_key", key))
+    monkeypatch.setattr(fs, "_fetch_twc", fs._fetch_twc_live)
+    calls = _twc_401(monkeypatch)
+    lat, lon = DEVICES[0]["info"]["coords"]["coords"]["lat"], DEVICES[0]["info"]["coords"]["coords"]["lon"]
+    try:
+        asyncio.run(forecast_twc.fetch(lat, lon, key))
+    except httpx.HTTPStatusError:
+        pass
+    now = int(time.time() * 1000)
+    asyncio.run(fs.check(DEVICES, now))
+    assert len(calls) == 1                  # the archive did not ask again
+    assert asyncio.run(fs.twc_status(now)) == fs.STATUS_KEY_REFUSED

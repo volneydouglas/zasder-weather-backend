@@ -28,4 +28,6 @@ primary_region = "lax"
 
 [[vm]]
   size = "shared-cpu-1x"
-  memory = "256mb"
+  # 512 MB since 2.9.1 (256 before): the year charts and records keep more of
+  # the database in memory. bin/upgrade.sh keeps a machine you made bigger.
+  memory = "512mb"

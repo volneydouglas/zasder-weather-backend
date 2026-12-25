@@ -240,7 +240,7 @@ def test_memory_pressure_recommends_the_next_preset_and_names_the_restart(
     (row,) = doc["advice"]
     assert row["kind"] == "memory"
     assert row["current"] == 512 and row["recommended"] == 1024
-    assert row["est_usd_per_month"] == pytest.approx(5.92 - 3.32)
+    assert row["est_usd_per_month"] == pytest.approx(6.70 - 3.69)
     assert row["restarts"] is True and "restarts" in row["reason"]
     assert doc["machine"]["rss_mb"] == 420.0
 
@@ -299,15 +299,15 @@ def test_the_top_of_the_preset_gets_advice_without_a_target(client, identity, mo
 # ── price math ─────────────────────────────────────────────────────────
 
 def test_the_price_table_is_the_published_one():
-    assert MA.SHARED_1X_USD_PER_MONTH == {256: 2.02, 512: 3.32,
-                                          1024: 5.92, 2048: 11.11}
+    assert MA.SHARED_1X_USD_PER_MONTH == {256: 2.19, 512: 3.69,
+                                          1024: 6.70, 2048: 12.70}
     assert MA.VOLUME_USD_PER_GB_MONTH == 0.15
-    assert "2026-09-05" in MA.PRICING_SOURCE
-    assert MA.memory_delta_usd("shared", 1, 256, 512) == pytest.approx(1.30)
-    # Past the named presets Fly's own rule applies: about $5 per GB.
-    assert MA.memory_usd_per_month("shared", 1, 3072) == pytest.approx(11.11 + 5.0)
+    assert "2026-12-24" in MA.PRICING_SOURCE
+    assert MA.memory_delta_usd("shared", 1, 256, 512) == pytest.approx(1.50)
+    # Past the named presets Fly's own rule applies: $6 per GB.
+    assert MA.memory_usd_per_month("shared", 1, 3072) == pytest.approx(12.70 + 6.0)
     # An unknown preset (performance CPUs) still prices the delta by that rule.
-    assert MA.memory_delta_usd("performance", 2, 4096, 8192) == pytest.approx(20.0)
+    assert MA.memory_delta_usd("performance", 2, 4096, 8192) == pytest.approx(24.0)
     assert MA.volume_delta_usd(7) == pytest.approx(1.05)
 
 

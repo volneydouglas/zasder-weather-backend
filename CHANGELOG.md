@@ -8,6 +8,37 @@ The running version is shown on the status page and at `GET /api/version`;
 the backend checks GitHub daily and shows an "update available" banner
 (disable with `UPDATE_CHECK=0`). To upgrade, run `bin/upgrade.sh`.
 
+## [2.9.1] — 2026-12-24
+
+Running the server without Docker, with its virtualenv at `.venv` in the
+checkout? Skip 2.9.0 and go straight to this version.
+
+### Fixed
+- **Updating no longer replaces a bare install's virtualenv.** 2.9.0 was
+  published with a `.venv` symlink in it by mistake, and checking it out
+  swapped a real `.venv` folder for a link that leads nowhere, so the
+  server could not start. Docker and Fly.io servers were not affected. If
+  it happened to you, make the virtualenv again after updating, best
+  outside the checkout: `python3 -m venv ~/.local/share/zasder/venv`, then
+  `~/.local/share/zasder/venv/bin/pip install -r requirements.txt`, and
+  point your service and update script at it. If you already rebuilt it as
+  `.venv` inside the checkout, git refuses this update until you run
+  `git rm --cached .venv` once; the folder stays. Your readings and
+  settings are not in the virtualenv and were not touched. Thanks to
+  adam8833 for the report (#16).
+- **`bin/upgrade.sh` keeps a machine you made bigger.** A deploy sizes the
+  machine from `fly.toml`, so extra memory was lost on every upgrade.
+- **Server recommendations quote Fly.io's current prices.** The list had
+  gone up since the figures were last read.
+
+### Changed
+- **New servers get 512 MB of memory** (256 before), from the setup script
+  and from the apps. It keeps the year charts and records quick as the
+  archive grows. On Fly.io's list prices that is about $1.50 a month more.
+  An existing server moves to 512 MB the next time you run
+  `bin/upgrade.sh`; automatic and in-app updates leave its size alone. To
+  stay at 256 MB, run `fly scale memory 256` after every `bin/upgrade.sh`.
+
 ## [2.9.0] — 2026-12-23
 
 Updating from 2.8 needs no steps. Your readings, stations, alert rules,

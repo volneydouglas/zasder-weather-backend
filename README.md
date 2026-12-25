@@ -53,7 +53,8 @@ repo's.)
 Two deployment modes for the backend itself:
 
 - **Cloud (Fly.io)** — recommended, and the only *supported* way to reach
-  your data off your LAN. ~$2/month, works anywhere you have internet.
+  your data off your LAN. About $3.85/month (512 MB of memory and a 1 GB
+  volume), works anywhere you have internet.
 - **Local Docker** — runs on any always-on Linux/macOS box. LAN-only:
   exposing it to the internet (port-forward, tunnel, reverse proxy) is on
   you. Good for "I want all my data on-premise."
@@ -1000,7 +1001,9 @@ nothing to do), refuses anything but `vX.Y.Z` or a tag that does not
 exist after `git fetch --tags`, backs up the database, runs
 `git checkout --detach <tag>` and `pip install -r requirements.txt`,
 restarts the server with `launchctl kickstart -k`, and polls
-`/api/version` until it reports the new version. On a failure it puts
+`/api/version` until it reports the new version. Keep the virtualenv
+outside the checkout (say `~/.local/share/zasder/venv`), so that nothing
+a release changes in the repo can touch it. On a failure it puts
 the previous commit and the database backup back and restarts. adam's
 runs about four seconds from tap to healthy.
 

@@ -12,8 +12,10 @@ zasder-install-summary.txt
 # Python
 __pycache__/
 *.py[cod]
-.venv/
-venv/
+# No trailing slash: `.venv/` matches a directory only, so a symlink with that
+# name was not ignored and got published (v2.9.0, issue #16).
+.venv
+venv
 *.egg-info/
 .pytest_cache/
 .mypy_cache/

@@ -147,6 +147,46 @@ case "$MODE" in
       err "Install it — https://fly.io/docs/install/ — then re-run."
       exit 1
     fi
+    # `fly deploy` sizes the machine from fly.toml, so one you made bigger
+    # (fly scale memory, or the app's Server Recommendations) would come back
+    # at the file's size. Carry the larger size into fly.toml first, and stop
+    # when Fly can't say what the size is: deploying blind could shrink it.
+    machines=""
+    for try in 1 2 3; do
+      machines="$("$FLY" machine list --json 2>/dev/null)" && break
+      machines=""
+      [ "$try" = 3 ] || sleep "${UPGRADE_RETRY_S:-5}"
+    done
+    if [ -z "$machines" ]; then
+      err "Couldn't read your machine's size from Fly, and deploying without it"
+      err "could take away memory you added. Nothing was deployed."
+      err "Check 'fly machine list', then re-run."
+      exit 1
+    fi
+    live_mb="$(printf '%s\n' "$machines" | grep -o '"memory_mb": *[0-9][0-9]*' | sed 's/.*: *//' | sort -n | tail -1 || true)"
+    # The size [[vm]] asks for, in MB ("512mb", "1gb" and a bare 512 are all
+    # valid there), or nothing when it is not a size this reads; a memory
+    # line in any other table is not the machine's.
+    toml_mb="$(awk '
+      /^[[:space:]]*\[/ { vm = ($0 ~ /^[[:space:]]*\[\[vm\]\]/) }
+      vm && /^[[:space:]]*memory[[:space:]]*=/ {
+        v = tolower($0); sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]*#.*$/, "", v)
+        gsub(/["\047_]/, "", v)   # TOML allows either quote, and 1_024
+        if (v !~ /^[0-9]+(\.[0-9]+)?[[:space:]]*(mb|gb)?[[:space:]]*$/) exit
+        n = v + 0; if (v ~ /gb/) n *= 1024
+        print int(n); exit
+      }' fly.toml)"
+    if [ -n "$live_mb" ] && [ -z "$toml_mb" ]; then
+      info "Found no [[vm]] memory size in fly.toml. If the machine comes back below"
+      info "its ${live_mb} MB, run:  fly scale memory ${live_mb}"
+    elif [ -n "$live_mb" ] && [ "$live_mb" -gt "$toml_mb" ]; then
+      tmp_toml=$(mktemp)
+      awk -v mb="$live_mb" '
+        /^[[:space:]]*\[/ { vm = ($0 ~ /^[[:space:]]*\[\[vm\]\]/) }
+        vm && /^[[:space:]]*memory[[:space:]]*=/ { sub(/=.*/, "= \"" mb "mb\"") }
+        { print }' fly.toml > "$tmp_toml" && mv "$tmp_toml" fly.toml
+      info "Keeping your machine's ${live_mb} MB of memory (the default is ${toml_mb} MB)."
+    fi
     info "Deploying to Fly.io…"
     "$FLY" deploy
     info "Done. Check the status page or:  fly logs"

@@ -8,7 +8,7 @@ not want to learn flyctl: read the machine and its volume through the
 Machines API the backend already holds a token for (self_update.py), put
 the numbers next to the process's own memory use and the database's
 growth rate, and say "extend the volume by 2 GB for about thirty cents a
-month" or "bump memory to 1 GB for about $2.60 a month, the server
+month" or "bump memory to 1 GB for about $3 a month, the server
 restarts". The apply route does exactly that call and nothing else.
 
 Where it is inert, by design:
@@ -23,7 +23,7 @@ Where it is inert, by design:
   invalidates the cache so the card re-reads afterwards.
 
 Prices are Fly's published list for the iad region, read from
-https://fly.io/docs/about/pricing/ on 2026-09-05 (PRICING below, with the
+https://fly.io/docs/about/pricing/ on 2026-12-24 (PRICING below, with the
 page's own wording). Other regions carry a markup; the card says
 "about" and names the region assumption.
 """
@@ -50,14 +50,14 @@ def _settings():
     return config.settings
 
 # ── pricing ───────────────────────────────────────────────────────────
-# fly.io/docs/about/pricing, region iad, read 2026-09-05:
-#   shared-cpu-1x 256MB $2.02/mo, 512MB $3.32, 1GB $5.92, 2GB $11.11;
-#   "the price of a named CPU/RAM preset, plus about $5 per 30 days per GB
-#    of additional RAM";
+# fly.io/docs/about/pricing, region iad, read 2026-12-24:
+#   shared-cpu-1x 256MB $2.19/mo, 512MB $3.69, 1GB $6.70;
+#   "Additional Machine RAM $6.00/GB/month";
+#   2GB is not in the page's own table: 1GB plus one GB at that rate.
 #   Fly Volumes "$0.15/GB per month of provisioned capacity".
-PRICING_SOURCE = "fly.io/docs/about/pricing, region iad, 2026-09-05"
-SHARED_1X_USD_PER_MONTH = {256: 2.02, 512: 3.32, 1024: 5.92, 2048: 11.11}
-EXTRA_RAM_USD_PER_GB_MONTH = 5.00
+PRICING_SOURCE = "fly.io/docs/about/pricing, region iad, 2026-12-24"
+SHARED_1X_USD_PER_MONTH = {256: 2.19, 512: 3.69, 1024: 6.70, 2048: 12.70}
+EXTRA_RAM_USD_PER_GB_MONTH = 6.00
 VOLUME_USD_PER_GB_MONTH = 0.15
 # shared-cpu-1x tops out at 2 GB on Fly; past that is a different preset
 # (shared-cpu-2x and up), which is a decision, not a one-tap bump.
